@@ -28,6 +28,24 @@ txs + swap_legs + prices ── costs ──> fill_costs, sandwiches
 CoinGecko pool trades ── crosscheck ──> cross_check_daily
 ```
 
+### The watchlist
+
+`refresh` builds it daily from CoinGecko's onchain pools megafilter, sorted by 24-hour volume,
+with at least $25,000 of liquidity and $25,000 of daily volume:
+
+- **long tail**: tokens in pools with a GeckoTerminal score of at least 75, then tokens listed
+  on CoinGecko. The score check alone leaves under 100 long-tail tokens;
+- **tokenized stocks**: the stocks that pools are quoted in (`rwa_stock`), at a $10,000 floor
+  and without the score check, which drops nearly all of them;
+- **CEX-listed**: Solana tokens that trade on major exchanges (coins megafilter), as a
+  comparison group.
+
+Stablecoins and liquid staking tokens (CoinGecko's categories) are left out, and so are
+copycats: of tokens sharing a symbol, those not on CoinGecko go when one is, and otherwise all
+but the deepest pool's. On 8 Dec 2026 this gave 313 tokens (165 long tail, 14 tokenized stocks,
+134 CEX-listed) and 687 pools whose swaps don't name the mint, filling the 1,000-account
+stream filter.
+
 ### How a fill's cost is split
 
 Each trader fill is valued at CoinGecko's USD prices at block time (interpolated between
@@ -42,15 +60,34 @@ polls). Its cost is in basis points of the value given:
 - **landing cost**: priority fee plus tip, and which landing service the tip went to.
 
 Swaps on pools whose price before the trade can't be read (prop AMMs, order books) are shown
-as **unsplit** (venue gap and fee+impact together). What the legs don't explain is shown as a
-**residual**.
+as **unsplit** (venue gap and fee+impact together), and so are routes through a token without a
+CoinGecko price (the poller also prices the 100 most-swapped tokens off the watchlist, which
+catches most route hops). What the legs don't explain is shown as a **residual**.
+
+CoinGecko's price for a token comes from its top pools and recent trades, not from the pool a
+fill hit at that moment, so the venue gap of a single fill can be either sign: on 8 Dec some
+PumpSwap tokens traded 0.3–0.5% below CoinGecko's price in the pool we saw, others above.
 
 The pool's price before each swap comes from its vault balances (constant-product pools) or
 from the pool's own swap event: Orca Whirlpool, Raydium CLMM and its forks (PancakeSwap v3,
 Byreal), Meteora DLMM and DAMM v2, Raydium CPMM and AMM v4, Pump.fun and PumpSwap. Many
 PumpSwap pools trade on a larger reserve than their vaults hold, so their price is read from the
-curve through each trade rather than from the vaults. Not priced yet (so unsplit): Raydium
-LaunchLab, Meteora DBC, and Pump.fun curves quoted in a token other than SOL.
+curve through each trade rather than from the vaults. An event is used only from the DEX that
+emits it (Anchor events with the same name share a discriminator), and a pool price that
+doesn't bracket the swap's own fill is dropped. Not priced yet (so unsplit): Raydium
+LaunchLab, Meteora DBC, and Pump.fun curves quoted in a token other than SOL; in five saved
+mainnet blocks they were under 1% of swap legs.
+
+### The cross-check
+
+`crosscheck` compares our capture with CoinGecko's trade feed for the busiest watched pools:
+how many of CoinGecko's trades (in slots we captured) we have, how many of ours CoinGecko
+lists, and how far the amounts differ. On 8 Dec, on 16 pools whose last 300 CoinGecko trades
+overlapped our blocks, we had all of CoinGecko's trades, CoinGecko listed all of ours on 14
+(88% and 75% on the other two), and the median amount difference was 0.0 bps on every pool.
+On Pump.fun and some PumpSwap pools CoinGecko lists the pool-side amounts before the venue's
+fees, where we record what the trader paid and got; the difference there is the fee (0.77% on
+the pools we checked).
 
 - `crates/filltax-decode`: turns a Solana transaction into swap legs and a fill summary. It has
   no network or database code. Legs are found generically, from the token and SOL movements

@@ -607,6 +607,7 @@ name = "filltax-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bs58",
  "chrono",
  "clickhouse",
  "filltax-decode",

@@ -5,6 +5,7 @@
 
 use crate::rpc::Rpc;
 use anyhow::{Context, Result};
+use filltax_core::config::RawKeep;
 use filltax_decode::{decode, rpc_json::from_rpc_json};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -126,7 +127,7 @@ pub async fn block(a: BlockArgs) -> Result<()> {
             }
             let Ok(view) = from_rpc_json(tx, Some(slot), Some(block_time), Some(i as u32)) else { continue };
             let d = decode(&view);
-            let Some(rows) = filltax_core::rows::build(&view, &d, block_time.max(0) as u32, 0, &Default::default(), false) else {
+            let Some(rows) = filltax_core::rows::build(&view, &d, block_time.max(0) as u32, 0, &Default::default(), RawKeep::Off) else {
                 continue;
             };
             ins.push(TxIn::from_rows(&rows.tx, &rows.legs));

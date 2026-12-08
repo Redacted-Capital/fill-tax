@@ -1,11 +1,20 @@
 //! `filltax refresh`: builds the watchlist and the pool list from CoinGecko (daily timer).
 //!
 //! Watchlist groups:
-//! - `solana_only`: long-tail Solana tokens from the onchain pools megafilter
-//!   (`checks=good_gt_score`, liquidity and volume floors, sorted by 24h volume);
-//! - `tokenized_stock`: tokens in pools quoted in tokenized stocks (`quote_token_preset=rwa_stock`);
+//! - `solana_only`: long-tail Solana tokens from the onchain pools megafilter, liquidity and
+//!   volume floors, sorted by 24h volume, in two passes: pools with a GeckoTerminal score of at
+//!   least 75 (`checks=good_gt_score`), then pools of tokens listed on CoinGecko
+//!   (`checks=on_coingecko`). The score check alone leaves under 100 long-tail tokens.
+//! - `tokenized_stock`: the tokenized stocks themselves, from pools quoted in them
+//!   (`quote_token_preset=rwa_stock`; no score check, which drops nearly all of them);
 //! - `cex_listed`: Solana coins that trade on major centralised exchanges (coins megafilter
 //!   with `asset_platform_id=solana` and `exchange_id`), mapped to mints with `/coins/list`.
+//!
+//! Stablecoins and liquid staking tokens (CoinGecko's `stablecoins` and
+//! `liquid-staking-tokens` categories) are dropped: their fills say little about long-tail
+//! costs. Copycats are dropped too: of tokens sharing a symbol, those without a CoinGecko id go when one
+//! has an id, and otherwise all but the one with the deepest pool go. The stock and CEX groups
+//! are kept whole; the long-tail group fills the rest of `--tokens`, busiest first.
 //!
 //! Majors (SOL, stables, big LSTs) are left out: they are priced, but they'd make the filter
 //! match most of the chain. Pools: each watchlist token's pools, owner program resolved by
@@ -27,6 +36,8 @@ pub struct Args {
     pub tokens: usize,
     pub min_liquidity_usd: f64,
     pub min_volume_usd: f64,
+    /// Liquidity and volume floor for pools quoted in tokenized stocks.
+    pub stock_min_usd: f64,
     /// Exchange ids for the CEX-listed group.
     pub exchanges: Vec<String>,
     /// Print what would be written without writing it.
@@ -117,6 +128,50 @@ fn token_from(attrs: Option<&Value>, mint: &str, grp: &'static str, pool: &Pool)
     }
 }
 
+/// CoinGecko ids of coins in categories the watchlist leaves out.
+const EXCLUDED_CATEGORIES: [&str; 2] = ["stablecoins", "liquid-staking-tokens"];
+
+async fn excluded_ids(cg: &CoinGecko) -> Result<HashSet<String>> {
+    let mut ids = HashSet::new();
+    for cat in EXCLUDED_CATEGORIES {
+        for page in 1..=8 {
+            let q = vec![
+                ("vs_currency", "usd".to_string()),
+                ("category", cat.to_string()),
+                ("per_page", "250".to_string()),
+                ("page", page.to_string()),
+            ];
+            let v = cg.get("/coins/markets", "/coins/markets", &q).await?;
+            let coins = v.as_array().cloned().unwrap_or_default();
+            ids.extend(coins.iter().filter_map(|c| c.get("id").and_then(Value::as_str)).map(str::to_string));
+            if coins.len() < 250 {
+                break;
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// Drops copycats among tokens sharing a symbol (see the module comment); returns how many.
+fn drop_copycats(tokens: &mut BTreeMap<String, Token>) -> usize {
+    let mut by_symbol: HashMap<String, Vec<&Token>> = HashMap::new();
+    for t in tokens.values().filter(|t| !t.symbol.is_empty()) {
+        by_symbol.entry(t.symbol.to_uppercase()).or_default().push(t);
+    }
+    let mut drop: Vec<String> = Vec::new();
+    for group in by_symbol.values().filter(|g| g.len() > 1) {
+        if group.iter().any(|t| !t.cg_id.is_empty()) {
+            drop.extend(group.iter().filter(|t| t.cg_id.is_empty()).map(|t| t.mint.clone()));
+        } else if let Some(keep) = group.iter().max_by(|x, y| x.liquidity_usd.total_cmp(&y.liquidity_usd)) {
+            drop.extend(group.iter().filter(|t| t.mint != keep.mint).map(|t| t.mint.clone()));
+        }
+    }
+    for m in &drop {
+        tokens.remove(m);
+    }
+    drop.len()
+}
+
 /// The long-tail side of a pool: the non-major token (base preferred).
 fn long_tail_side(pool: &Pool) -> Option<&str> {
     let reg = Registry::get();
@@ -128,26 +183,30 @@ fn long_tail_side(pool: &Pool) -> Option<&str> {
     }
 }
 
-async fn megafilter_tokens(
-    cg: &CoinGecko,
-    a: &Args,
-    preset: Option<&str>,
+/// One megafilter query for watchlist tokens.
+struct Pass {
     grp: &'static str,
-    want: usize,
-    out: &mut BTreeMap<String, Token>,
-) -> Result<()> {
+    checks: Option<&'static str>,
+    preset: Option<&'static str>,
+    min_liquidity_usd: f64,
+    min_volume_usd: f64,
+}
+
+async fn megafilter_tokens(cg: &CoinGecko, pass: &Pass, want: usize, out: &mut BTreeMap<String, Token>) -> Result<()> {
     let mut added = 0;
     for page in 1..=60 {
         let mut q = vec![
             ("networks", "solana".to_string()),
             ("include", "base_token,quote_token,dex".to_string()),
             ("sort", "h24_volume_usd_desc".to_string()),
-            ("checks", "good_gt_score".to_string()),
-            ("reserve_in_usd_min", a.min_liquidity_usd.to_string()),
-            ("h24_volume_usd_min", a.min_volume_usd.to_string()),
+            ("reserve_in_usd_min", pass.min_liquidity_usd.to_string()),
+            ("h24_volume_usd_min", pass.min_volume_usd.to_string()),
             ("page", page.to_string()),
         ];
-        if let Some(p) = preset {
+        if let Some(c) = pass.checks {
+            q.push(("checks", c.to_string()));
+        }
+        if let Some(p) = pass.preset {
             q.push(("quote_token_preset", p.to_string()));
         }
         let v = cg.get("/onchain/pools/megafilter", "/onchain/pools/megafilter", &q).await?;
@@ -156,28 +215,21 @@ async fn megafilter_tokens(
             break;
         }
         for pool in &pools {
-            // for tokenized stocks the stock is the quote token, so take both non-major sides
-            let sides: Vec<&str> = if preset.is_some() {
-                [pool.base.as_str(), pool.quote.as_str()]
-                    .into_iter()
-                    .filter(|m| m.parse::<Pubkey>().is_ok_and(|k| !Registry::get().is_major(&k)))
-                    .collect()
-            } else {
-                long_tail_side(pool).into_iter().collect()
-            };
-            for mint in sides {
-                if mint.parse::<Pubkey>().is_err() || out.contains_key(mint) {
-                    continue;
-                }
-                out.insert(mint.to_string(), token_from(tokens.get(mint), mint, grp, pool));
-                added += 1;
+            // in pools quoted in a tokenized stock the quote token is the stock; the base is
+            // usually a meme coin, which has to qualify on its own
+            let side = if pass.preset.is_some() { Some(pool.quote.as_str()) } else { long_tail_side(pool) };
+            let Some(mint) = side else { continue };
+            if mint.parse::<Pubkey>().is_err() || out.contains_key(mint) {
+                continue;
             }
+            out.insert(mint.to_string(), token_from(tokens.get(mint), mint, pass.grp, pool));
+            added += 1;
         }
         if added >= want {
             break;
         }
     }
-    tracing::info!(grp, added, "megafilter tokens");
+    tracing::info!(grp = pass.grp, checks = pass.checks.unwrap_or("none"), added, "megafilter tokens");
     Ok(())
 }
 
@@ -238,8 +290,11 @@ async fn cex_tokens(cg: &CoinGecko, a: &Args, out: &mut BTreeMap<String, Token>)
                 top_pool: String::new(),
             }
         });
-        // a token found onchain that also trades on a CEX belongs to the CEX group
-        t.grp = "cex_listed";
+        // a long-tail token that also trades on a CEX belongs to the CEX group; tokenized
+        // stocks keep theirs
+        if t.grp == "solana_only" {
+            t.grp = "cex_listed";
+        }
         if t.cg_id.is_empty() {
             t.cg_id = id.to_string();
         }
@@ -256,15 +311,42 @@ pub async fn run(cfg: &Config, ch: clickhouse::Client, a: Args) -> Result<()> {
     let reg = Registry::get();
 
     let mut tokens: BTreeMap<String, Token> = BTreeMap::new();
-    megafilter_tokens(&cg, &a, None, "solana_only", a.tokens, &mut tokens).await?;
-    megafilter_tokens(&cg, &a, Some("rwa_stock"), "tokenized_stock", 100, &mut tokens).await?;
+    let long_tail = |checks| Pass {
+        grp: "solana_only",
+        checks: Some(checks),
+        preset: None,
+        min_liquidity_usd: a.min_liquidity_usd,
+        min_volume_usd: a.min_volume_usd,
+    };
+    // stocks first, so a stock that also trades in a high-score pool stays in its group
+    let stocks = Pass {
+        grp: "tokenized_stock",
+        checks: None,
+        preset: Some("rwa_stock"),
+        min_liquidity_usd: a.stock_min_usd,
+        min_volume_usd: a.stock_min_usd,
+    };
+    megafilter_tokens(&cg, &stocks, 100, &mut tokens).await?;
+    megafilter_tokens(&cg, &long_tail("good_gt_score"), a.tokens, &mut tokens).await?;
+    megafilter_tokens(&cg, &long_tail("on_coingecko"), a.tokens, &mut tokens).await?;
     if !a.exchanges.is_empty() {
         cex_tokens(&cg, &a, &mut tokens).await?;
     }
-    // keep the busiest, leaving room in the filter for pools
-    let mut list: Vec<Token> = tokens.into_values().collect();
+    let excluded = excluded_ids(&cg).await?;
+    let stables: Vec<String> = tokens.values().filter(|t| excluded.contains(&t.cg_id)).map(|t| t.symbol.clone()).collect();
+    tokens.retain(|_, t| !excluded.contains(&t.cg_id));
+    tracing::info!(n = stables.len(), symbols = %stables.join(","), "dropped stablecoins and liquid staking tokens");
+    let copycats = drop_copycats(&mut tokens);
+    tracing::info!(copycats, "dropped tokens sharing a symbol");
+    // the stock and CEX groups whole, then the busiest long-tail tokens, leaving room in the
+    // filter for pools
+    let limit = a.tokens.min(cfg.filter_max_accounts);
+    let (mut list, mut rest): (Vec<Token>, Vec<Token>) = tokens.into_values().partition(|t| t.grp != "solana_only");
     list.sort_by(|x, y| y.volume_24h_usd.total_cmp(&x.volume_24h_usd));
-    list.truncate(a.tokens.min(cfg.filter_max_accounts));
+    list.truncate(limit);
+    rest.sort_by(|x, y| y.volume_24h_usd.total_cmp(&x.volume_24h_usd));
+    rest.truncate(limit - list.len());
+    list.extend(rest);
     anyhow::ensure!(!list.is_empty(), "CoinGecko returned no tokens for the watchlist");
 
     // each token's pools (first page: the 20 busiest)
@@ -391,5 +473,36 @@ mod tests {
         assert!((p.reserve_usd - 1257212.6821).abs() < 1e-6 && (p.volume_24h_usd - 4631158.03685961).abs() < 1e-6);
         assert_eq!(tokens["BASE1"]["symbol"], "ONE");
         assert_eq!(long_tail_side(p), Some("BASE1"));
+    }
+
+    #[test]
+    fn copycats_are_dropped() {
+        let t = |mint: &str, symbol: &str, cg_id: &str, liquidity_usd: f64| Token {
+            mint: mint.into(),
+            symbol: symbol.into(),
+            name: String::new(),
+            cg_id: cg_id.into(),
+            decimals: None,
+            grp: "solana_only",
+            liquidity_usd,
+            volume_24h_usd: 0.0,
+            top_pool: String::new(),
+        };
+        let mut m: BTreeMap<String, Token> = [
+            // two listed tokens that share a symbol, and an unlisted copy
+            t("a1", "AVA", "ava-ai", 1.0),
+            t("a2", "ava", "concierge-io", 2.0),
+            t("a3", "AVA", "", 9.0),
+            // no listed token: keep the deepest
+            t("u1", "UBF", "", 1.0),
+            t("u2", "UBF", "", 5.0),
+            t("u3", "UBF", "", 3.0),
+            t("x", "ONE", "", 1.0),
+        ]
+        .into_iter()
+        .map(|t| (t.mint.clone(), t))
+        .collect();
+        assert_eq!(drop_copycats(&mut m), 3);
+        assert_eq!(m.keys().map(String::as_str).collect::<Vec<_>>(), ["a1", "a2", "u2", "x"]);
     }
 }

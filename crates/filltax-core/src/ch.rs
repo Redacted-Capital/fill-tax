@@ -21,12 +21,27 @@ pub fn client(cfg: &Config) -> Client {
         .with_database(&cfg.clickhouse_database)
 }
 
-/// Statements of one schema file, with `{raw_ttl_days}` filled in. Comment lines are dropped
-/// first so a `;` inside a comment can't split a statement.
+/// A line without its `--` comment, if any (outside single-quoted strings).
+fn strip_comment(line: &str) -> &str {
+    let mut quoted = false;
+    let b = line.as_bytes();
+    for i in 0..b.len() {
+        match b[i] {
+            b'\'' => quoted = !quoted,
+            b'-' if !quoted && b.get(i + 1) == Some(&b'-') => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
+/// Statements of one schema file, with `{raw_ttl_days}` filled in. Comments are dropped first
+/// so a `;` inside a comment can't split a statement.
 pub fn statements(sql: &str, raw_ttl_days: u32) -> Vec<String> {
     let body: String = sql
         .lines()
-        .filter(|l| !l.trim_start().starts_with("--"))
+        .map(strip_comment)
+        .filter(|l| !l.trim().is_empty())
         .collect::<Vec<_>>()
         .join("\n")
         .replace("{raw_ttl_days}", &raw_ttl_days.to_string());
@@ -145,6 +160,16 @@ impl Sink {
         Ok(())
     }
 
+    /// End every open `INSERT` now. For sources that can go quiet for longer than
+    /// ClickHouse's receive timeout (30 s) between calls to `commit`.
+    pub async fn flush(&mut self) -> Result<()> {
+        self.raw.force_commit().await.context("raw_tx flush")?;
+        self.txs.force_commit().await.context("txs flush")?;
+        self.legs.force_commit().await.context("swap_legs flush")?;
+        self.blocks.force_commit().await.context("blocks flush")?;
+        Ok(())
+    }
+
     pub async fn end(self) -> Result<()> {
         self.raw.end().await?;
         self.txs.end().await?;
@@ -189,6 +214,13 @@ mod tests {
         let two = statements(SCHEMA[1].1, 30);
         assert!(two.iter().all(|s| s.starts_with("CREATE TABLE IF NOT EXISTS") || s.contains("ADD COLUMN IF NOT EXISTS")), "{two:#?}");
         assert_eq!(two.len(), 4);
+    }
+
+    #[test]
+    fn comments_with_semicolons_dont_split() {
+        // (a `;` inside a quoted string would still split; the schema has none)
+        let sql = "-- a; b\nCREATE TABLE t (x String DEFAULT '--', y UInt8) -- c; d\nENGINE = Memory;\n";
+        assert_eq!(statements(sql, 1), ["CREATE TABLE t (x String DEFAULT '--', y UInt8) \nENGINE = Memory"]);
     }
 }
 

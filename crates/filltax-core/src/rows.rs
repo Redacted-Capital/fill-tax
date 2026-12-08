@@ -3,17 +3,83 @@
 //! milliseconds (i64). The ClickHouse client checks these against the live table schema on
 //! the first insert, so a mismatch fails loudly rather than writing garbage.
 
+use crate::config::RawKeep;
 use clickhouse::Row;
 use filltax_decode::{DECODER_VERSION, Decoded, Pubkey, TxView};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+
+/// A transaction signature, stored as its 64 raw bytes (`FixedString(64)`, 25 bytes less than
+/// base58 text) and shown as base58.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Sig(pub [u8; 64]);
+
+impl Sig {
+    /// The first 64 bytes of `b`, zero-padded.
+    pub fn from_slice(b: &[u8]) -> Self {
+        let mut s = [0u8; 64];
+        let n = b.len().min(64);
+        s[..n].copy_from_slice(&b[..n]);
+        Sig(s)
+    }
+
+    pub fn from_b58(s: &str) -> Option<Self> {
+        let v = bs58::decode(s).into_vec().ok()?;
+        (v.len() == 64).then(|| Sig::from_slice(&v))
+    }
+}
+
+impl std::fmt::Display for Sig {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&bs58::encode(self.0).into_string())
+    }
+}
+
+impl std::fmt::Debug for Sig {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+// as a 64-tuple of bytes, the way the ClickHouse client maps `FixedString(64)` (serde's own
+// array impls stop at 32)
+impl Serialize for Sig {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeTuple;
+        let mut t = s.serialize_tuple(64)?;
+        for b in &self.0 {
+            t.serialize_element(b)?;
+        }
+        t.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Sig {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Sig;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("64 signature bytes")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Sig, A::Error> {
+                let mut s = [0u8; 64];
+                for (i, b) in s.iter_mut().enumerate() {
+                    *b = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(i, &self))?;
+                }
+                Ok(Sig(s))
+            }
+        }
+        d.deserialize_tuple(64, V)
+    }
+}
 
 #[derive(Row, Serialize, Deserialize, Clone, Debug)]
 pub struct RawTxRow {
     pub block_time: u32,
     pub slot: u64,
     pub tx_index: u32,
-    pub signature: String,
+    pub signature: Sig,
     pub received_at: i64,
     pub version: u8,
     pub format: u8,
@@ -55,9 +121,10 @@ pub struct TxRow {
     pub block_time: u32,
     pub slot: u64,
     pub tx_index: u32,
-    pub signature: String,
+    pub signature: Sig,
     pub decoder_version: u16,
     pub version: u8,
+    /// Empty when the fee payer is the trader (98% of transactions).
     pub fee_payer: String,
     pub trader: String,
     pub signatures: u16,
@@ -93,7 +160,6 @@ pub struct LegRow {
     pub slot: u64,
     pub tx_index: u32,
     pub leg_idx: u8,
-    pub signature: String,
     pub decoder_version: u16,
     pub ord: u16,
     pub top: u8,
@@ -104,7 +170,6 @@ pub struct LegRow {
     pub pool: String,
     pub pool_is_authority: bool,
     pub user: String,
-    pub trader: String,
     pub mint_in: String,
     pub mint_out: String,
     pub amount_in: u64,
@@ -224,21 +289,14 @@ fn b58(p: &Pubkey) -> String {
 }
 
 /// Build the rows for one decoded transaction. Returns `None` for transactions without swap
-/// legs, which Fill Tax doesn't store. The raw blob is kept unless the transaction is
-/// arb-like or `keep_raw` is false (disk guard).
-pub fn build(
-    view: &TxView,
-    decoded: &Decoded,
-    block_time: u32,
-    received_at: i64,
-    watch: &HashSet<Pubkey>,
-    keep_raw: bool,
-) -> Option<TxRows> {
+/// legs, which Fill Tax doesn't store. The raw blob is kept as `raw` says, and never for
+/// arb-like transactions.
+pub fn build(view: &TxView, decoded: &Decoded, block_time: u32, received_at: i64, watch: &HashSet<Pubkey>, raw: RawKeep) -> Option<TxRows> {
     if decoded.legs.is_empty() {
         return None;
     }
     let s = &decoded.summary;
-    let signature = view.signature_b58();
+    let signature = Sig::from_slice(&view.signature);
     let slot = view.slot;
     let tx_index = view.tx_index.unwrap_or(0);
     let mut watch_mints: Vec<String> = decoded
@@ -251,11 +309,17 @@ pub fn build(
         .map(b58)
         .collect();
     watch_mints.sort();
-    let raw = (keep_raw && !s.arb_like).then(|| RawTxRow {
+    let keep_raw = !s.arb_like
+        && match raw {
+            RawKeep::All => true,
+            RawKeep::Unpriced => decoded.legs.iter().any(|l| l.price_before.is_none()),
+            RawKeep::Off => false,
+        };
+    let raw = keep_raw.then(|| RawTxRow {
         block_time,
         slot,
         tx_index,
-        signature: signature.clone(),
+        signature,
         received_at,
         version: view.version.as_u8(),
         format: filltax_decode::compact::FORMAT,
@@ -265,10 +329,10 @@ pub fn build(
         block_time,
         slot,
         tx_index,
-        signature: signature.clone(),
+        signature,
         decoder_version: DECODER_VERSION,
         version: view.version.as_u8(),
-        fee_payer: b58(&s.fee_payer),
+        fee_payer: if s.fee_payer == s.trader { String::new() } else { b58(&s.fee_payer) },
         trader: b58(&s.trader),
         signatures: s.signatures.min(u32::from(u16::MAX)) as u16,
         fee: s.fee,
@@ -296,7 +360,6 @@ pub fn build(
         raw_stored: raw.is_some(),
         received_at,
     };
-    let trader = b58(&s.trader);
     let legs = decoded
         .legs
         .iter()
@@ -306,7 +369,6 @@ pub fn build(
             slot,
             tx_index,
             leg_idx: i.min(255) as u8,
-            signature: signature.clone(),
             decoder_version: DECODER_VERSION,
             ord: l.ord,
             top: l.top.min(255) as u8,
@@ -317,7 +379,6 @@ pub fn build(
             pool: b58(&l.pool),
             pool_is_authority: l.pool_is_authority,
             user: l.user.as_ref().map(b58).unwrap_or_default(),
-            trader: trader.clone(),
             mint_in: b58(&l.mint_in),
             mint_out: b58(&l.mint_out),
             amount_in: l.amount_in,

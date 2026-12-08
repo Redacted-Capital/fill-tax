@@ -25,8 +25,9 @@ pub const WSOL: &str = "So11111111111111111111111111111111111111112";
 pub const USDC: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 pub const USDT: &str = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
 
-/// Quote assets and liquid staking tokens. They appear in most swaps, so they are never put in
-/// the gRPC filter (they'd match nearly everything), but they are still priced.
+/// Quote assets, liquid staking tokens and bridged BTC and ETH. They appear in most swaps or
+/// are large caps, so they are never put in the gRPC filter or the long-tail index, but they
+/// are still priced.
 pub const MAJORS: &[&str] = &[
     WSOL,
     USDC,
@@ -37,6 +38,9 @@ pub const MAJORS: &[&str] = &[
     "mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So",  // mSOL
     "bSo13r4TkiE4KumL71LsHTPpL2euBYLFx6h9HP3piy1",  // bSOL
     "jupSoLaHXQiZZTSfEWMTRRgpnyFm8f6sZdosWBjx93v",  // JupSOL
+    "cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij",  // cbBTC
+    "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh", // WBTC (Wormhole)
+    "7vfCXTUXx5WJV5JADk17DUJ4ksgau7utNKj4b963voxs", // WETH (Wormhole)
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

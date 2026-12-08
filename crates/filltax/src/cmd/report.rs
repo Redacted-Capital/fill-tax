@@ -140,8 +140,8 @@ pub async fn storage(cfg: &Config, ch: &clickhouse::Client) -> Result<()> {
     println!("{:<18} {:>12} {:>8} {:>10.2} {:>10.2} {:>12.1}", "total", "", "", tot_now, tot_day, tot_proj);
     let free = filltax_core::ch::free_bytes(ch).await? as f64 / GB;
     println!(
-        "free on ClickHouse's disk: {free:.0} GB; raw TTL {} days; raw pauses below {} GB free, inserts halt below {} GB",
-        cfg.raw_ttl_days, cfg.raw_pause_free_gb, cfg.halt_free_gb
+        "free on ClickHouse's disk: {free:.0} GB; raw TTL {} days, RAW_KEEP {:?}; raw pauses below {} GB free, inserts halt below {} GB",
+        cfg.raw_ttl_days, cfg.raw_keep, cfg.raw_pause_free_gb, cfg.halt_free_gb
     );
     println!(
         "(rates need at least an hour of data; fresh parts compress less than merged ones; {} days to judging)",

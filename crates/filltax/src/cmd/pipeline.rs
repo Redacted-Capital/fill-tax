@@ -5,6 +5,7 @@ use anyhow::Result;
 use clickhouse::Client;
 use filltax_core::Config;
 use filltax_core::ch::{Sink, free_bytes};
+use filltax_core::config::RawKeep;
 use filltax_core::rows::{BlockRow, StatsRow, build, now_ms};
 use filltax_decode::{Pubkey, TxView, decode};
 use std::collections::{BTreeMap, HashSet};
@@ -100,7 +101,8 @@ impl Pipeline {
 
     async fn write_tx(&mut self, view: &TxView, block_time: u32, received_at: i64) -> Result<()> {
         let decoded = decode(view);
-        let Some(rows) = build(view, &decoded, block_time, received_at, &self.watch, self.keep_raw) else {
+        let raw = if self.keep_raw { self.cfg.raw_keep } else { RawKeep::Off };
+        let Some(rows) = build(view, &decoded, block_time, received_at, &self.watch, raw) else {
             return Ok(());
         };
         self.stats.txs += 1;
@@ -143,6 +145,12 @@ impl Pipeline {
             self.flush_stats().await?;
         }
         Ok(())
+    }
+
+    /// Write everything buffered now (see `Sink::flush`).
+    pub async fn flush(&mut self) -> Result<()> {
+        self.tick().await?;
+        self.sink.flush().await
     }
 
     async fn flush_stats(&mut self) -> Result<()> {

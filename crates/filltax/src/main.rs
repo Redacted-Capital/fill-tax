@@ -56,10 +56,13 @@ enum Cmd {
     Refresh {
         #[arg(long, default_value_t = 400)]
         tokens: usize,
-        #[arg(long, default_value_t = 50_000.0)]
+        #[arg(long, default_value_t = 25_000.0)]
         min_liquidity_usd: f64,
-        #[arg(long, default_value_t = 50_000.0)]
+        #[arg(long, default_value_t = 25_000.0)]
         min_volume_usd: f64,
+        /// Liquidity and volume floor for pools quoted in tokenized stocks.
+        #[arg(long, default_value_t = 10_000.0)]
+        stock_min_usd: f64,
         /// CoinGecko exchange ids for the CEX-listed group (comma-separated; empty to skip).
         #[arg(long, default_value = "binance,coinbase-exchange,bybit_spot,okx,upbit,kraken", value_delimiter = ',')]
         exchanges: Vec<String>,
@@ -71,7 +74,7 @@ enum Cmd {
         #[arg(long)]
         once: bool,
         /// Also price this many of the most-swapped tokens in the last 2 h of captured swaps
-        /// (for runs without a watchlist, such as a Demo key).
+        /// that aren't on the watchlist (route hops; or everything, without a watchlist).
         #[arg(long, default_value_t = 0)]
         captured: usize,
     },
@@ -174,9 +177,10 @@ async fn main() -> Result<()> {
             let reachable = db.query("SELECT 1").fetch_one::<u8>().await.is_ok();
             cmd::report::check_coingecko(&cfg, reachable.then_some(db)).await
         }
-        Cmd::Refresh { tokens, min_liquidity_usd, min_volume_usd, exchanges, dry_run } => {
+        Cmd::Refresh { tokens, min_liquidity_usd, min_volume_usd, stock_min_usd, exchanges, dry_run } => {
             let exchanges = exchanges.into_iter().filter(|e| !e.trim().is_empty()).collect();
-            cmd::refresh::run(&cfg, db, cmd::refresh::Args { tokens, min_liquidity_usd, min_volume_usd, exchanges, dry_run }).await
+            let args = cmd::refresh::Args { tokens, min_liquidity_usd, min_volume_usd, stock_min_usd, exchanges, dry_run };
+            cmd::refresh::run(&cfg, db, args).await
         }
         Cmd::Poll { once, captured } => cmd::poll::run(&cfg, db, once, captured).await,
         Cmd::Coverage { blocks } => cmd::report::coverage(&cfg, &db, blocks).await,

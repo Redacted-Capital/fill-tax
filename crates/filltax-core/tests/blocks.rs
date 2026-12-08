@@ -8,6 +8,7 @@
 //! its pools against those). That reference only exercises the arithmetic; it is never shown
 //! as a result.
 
+use filltax_core::config::RawKeep;
 use filltax_core::costs::{FixedBook, Role, TxIn, analyse_slot};
 use filltax_core::rows::build;
 use filltax_decode::programs::{USDC, WSOL};
@@ -17,7 +18,7 @@ use std::path::Path;
 
 const USDT: &str = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
 
-fn blocks() -> Vec<(String, Vec<TxIn>)> {
+fn block_files() -> Vec<std::path::PathBuf> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/blocks");
     let mut files: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
@@ -28,6 +29,10 @@ fn blocks() -> Vec<(String, Vec<TxIn>)> {
     files.sort();
     assert!(!files.is_empty(), "no block files in {}", dir.display());
     files
+}
+
+fn blocks() -> Vec<(String, Vec<TxIn>)> {
+    block_files()
         .iter()
         .map(|p| {
             let mut txs: Vec<TxIn> = filltax_core::blockfile::read(p)
@@ -36,7 +41,7 @@ fn blocks() -> Vec<(String, Vec<TxIn>)> {
                 .filter_map(|blob| {
                     let view = compact::decode(blob).unwrap();
                     let d = decode(&view);
-                    let rows = build(&view, &d, view.block_time.unwrap_or(0) as u32, 0, &Default::default(), false)?;
+                    let rows = build(&view, &d, view.block_time.unwrap_or(0) as u32, 0, &Default::default(), RawKeep::Off)?;
                     Some(TxIn::from_rows(&rows.tx, &rows.legs))
                 })
                 .collect();
@@ -179,5 +184,64 @@ fn print_fees_and_sandwiches() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn raw_copies_follow_raw_keep() {
+    let (mut swaps, mut all, mut unpriced) = (0, 0, 0);
+    for p in block_files() {
+        for blob in filltax_core::blockfile::read(&p).unwrap() {
+            let view = compact::decode(&blob).unwrap();
+            let d = decode(&view);
+            let row = |raw| build(&view, &d, 0, 0, &Default::default(), raw);
+            let Some(a) = row(RawKeep::All) else { continue };
+            swaps += 1;
+            let has_unpriced = a.legs.iter().any(|l| l.price_before.is_none());
+            // arb-like transactions never get a raw copy; the rest do under `all`
+            assert_eq!(a.raw.is_some(), !a.tx.arb_like, "{}", a.tx.signature);
+            assert_eq!(a.tx.raw_stored, a.raw.is_some());
+            let u = row(RawKeep::Unpriced).unwrap();
+            assert_eq!(u.raw.is_some(), !u.tx.arb_like && has_unpriced, "{}", u.tx.signature);
+            assert!(row(RawKeep::Off).unwrap().raw.is_none());
+            // the decoded rows don't depend on the raw policy
+            assert_eq!(u.legs.len(), a.legs.len());
+            all += usize::from(a.raw.is_some());
+            unpriced += usize::from(u.raw.is_some());
+        }
+    }
+    println!("{swaps} swap transactions: raw copies {all} with RAW_KEEP=all, {unpriced} with RAW_KEEP=unpriced");
+    assert!(unpriced < all);
+}
+
+#[test]
+#[ignore = "prints which DEXes' legs have no pool price; run with --ignored --nocapture"]
+fn print_unpriced_by_dex() {
+    let mut by_dex: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut fills = (0usize, 0usize);
+    for p in block_files() {
+        for blob in filltax_core::blockfile::read(&p).unwrap() {
+            let view = compact::decode(&blob).unwrap();
+            let d = decode(&view);
+            if d.legs.is_empty() {
+                continue;
+            }
+            if !d.summary.arb_like {
+                fills.0 += 1;
+                fills.1 += usize::from(d.legs.iter().any(|l| l.price_before.is_none()));
+            }
+            for l in d.legs.iter().filter(|_| !d.summary.arb_like) {
+                let e = by_dex.entry(l.dex.to_string()).or_default();
+                e.0 += 1;
+                e.1 += usize::from(l.price_before.is_none());
+            }
+        }
+    }
+    let total: usize = by_dex.values().map(|v| v.0).sum();
+    println!("{} non-arb swap transactions, {} with an unpriced leg; {total} legs", fills.0, fills.1);
+    let mut v: Vec<_> = by_dex.into_iter().collect();
+    v.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
+    for (dex, (n, u)) in v {
+        println!("  {dex:<20} {n:>5} legs ({:>4.1}%), {u:>4} unpriced", 100.0 * n as f64 / total as f64);
     }
 }

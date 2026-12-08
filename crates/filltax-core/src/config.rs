@@ -82,6 +82,7 @@ pub struct Config {
     /// Seconds between price polls.
     pub poll_interval_s: u64,
     pub raw_ttl_days: u32,
+    pub raw_keep: RawKeep,
     /// Below this much free disk the collector stops storing raw blobs.
     pub raw_pause_free_gb: u64,
     /// Below this much free disk the collector stops inserting anything.
@@ -89,6 +90,20 @@ pub struct Config {
     pub filter_max_accounts: usize,
     pub filter_mode: FilterMode,
     pub solana_rpc_url: String,
+}
+
+/// Which swap transactions get a compact raw copy, for re-decoding later (`RAW_KEEP`).
+/// Arb-like transactions never do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawKeep {
+    /// Every one (`all`, the default).
+    All,
+    /// Only those with a leg that has no pool price yet (`unpriced`): an unknown DEX, or one
+    /// without a price decoder. Cuts raw storage by about three quarters, but a decoder bug in
+    /// a priced DEX can then only be fixed going forward.
+    Unpriced,
+    /// None: the disk guard's pause.
+    Off,
 }
 
 fn var(name: &str) -> Option<String> {
@@ -117,6 +132,11 @@ impl Config {
             "programs" => FilterMode::Programs,
             other => bail!("FILTER_MODE must be watchlist or programs, not {other:?}"),
         };
+        let raw_keep = match var("RAW_KEEP").as_deref().unwrap_or("all") {
+            "all" => RawKeep::All,
+            "unpriced" => RawKeep::Unpriced,
+            other => bail!("RAW_KEEP must be all or unpriced, not {other:?}"),
+        };
         let cfg = Config {
             clickhouse_url: var("CLICKHOUSE_URL").unwrap_or_else(|| "http://127.0.0.1:8123".into()),
             clickhouse_database: var("CLICKHOUSE_DATABASE").unwrap_or_else(|| "fill_tax".into()),
@@ -130,6 +150,7 @@ impl Config {
             cg_calls_per_min: parsed("CG_CALLS_PER_MIN", coingecko_plan.default_calls_per_min())?,
             poll_interval_s: parsed("POLL_INTERVAL_S", coingecko_plan.default_poll_interval_s())?,
             raw_ttl_days: parsed("RAW_TTL_DAYS", 30)?,
+            raw_keep,
             raw_pause_free_gb: parsed("RAW_PAUSE_FREE_GB", 150)?,
             halt_free_gb: parsed("HALT_FREE_GB", 50)?,
             filter_max_accounts: parsed("FILTER_MAX_ACCOUNTS", 1000)?,
@@ -176,6 +197,7 @@ impl fmt::Debug for Config {
             .field("cg_calls_per_min", &self.cg_calls_per_min)
             .field("poll_interval_s", &self.poll_interval_s)
             .field("raw_ttl_days", &self.raw_ttl_days)
+            .field("raw_keep", &self.raw_keep)
             .field("raw_pause_free_gb", &self.raw_pause_free_gb)
             .field("halt_free_gb", &self.halt_free_gb)
             .field("filter_max_accounts", &self.filter_max_accounts)

@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS raw_tx
     block_time   DateTime('UTC'),
     slot         UInt64,
     tx_index     UInt32,
-    signature    String,
+    signature    FixedString(64),  -- raw bytes, base58Encode(signature) gives the text
     received_at  DateTime64(3, 'UTC'),
     version      UInt8,
     format       UInt8,
@@ -28,10 +28,10 @@ CREATE TABLE IF NOT EXISTS txs
     block_time        DateTime('UTC'),
     slot              UInt64,
     tx_index          UInt32,
-    signature         String,
+    signature         FixedString(64),  -- raw bytes, base58Encode(signature) gives the text
     decoder_version   UInt16,
     version           UInt8,
-    fee_payer         String,
+    fee_payer         String,           -- empty when it is the trader
     trader            String,
     signatures        UInt16,
     fee               UInt64,
@@ -63,14 +63,14 @@ ENGINE = ReplacingMergeTree(decoder_version)
 PARTITION BY toDate(block_time)
 ORDER BY (slot, tx_index);
 
--- One row per swap leg. Ordered by pool so same-slot sandwiches are a range scan.
+-- One row per swap leg. Ordered by pool so same-slot sandwiches are a range scan. The
+-- signature and trader are in txs: join on (slot, tx_index).
 CREATE TABLE IF NOT EXISTS swap_legs
 (
     block_time        DateTime('UTC'),
     slot              UInt64,
     tx_index          UInt32,
     leg_idx           UInt8,
-    signature         String,
     decoder_version   UInt16,
     ord               UInt16,
     top               UInt8,
@@ -81,7 +81,6 @@ CREATE TABLE IF NOT EXISTS swap_legs
     pool              String,
     pool_is_authority Bool,
     user              String,
-    trader            String,
     mint_in           String,
     mint_out          String,
     amount_in         UInt64,

@@ -32,17 +32,16 @@ async fn watch_mints(ch: &clickhouse::Client) -> Result<Vec<WatchMint>> {
 }
 
 /// The `n` most-swapped mints in the last two hours of captured legs, majors left out.
-async fn captured_mints(ch: &clickhouse::Client, n: usize) -> Result<Vec<String>> {
+async fn captured_mints(ch: &clickhouse::Client, n: usize, polled: &[String]) -> Result<Vec<String>> {
     if n == 0 {
         return Ok(vec![]);
     }
-    let majors: Vec<String> = MAJORS.iter().map(|m| m.to_string()).collect();
     Ok(ch
         .query(
             "SELECT mint FROM (SELECT arrayJoin([mint_in, mint_out]) AS mint FROM swap_legs \
              WHERE block_time > now() - INTERVAL 2 HOUR) WHERE mint NOT IN ? GROUP BY mint ORDER BY count() DESC LIMIT ?",
         )
-        .bind(majors)
+        .bind(polled)
         .bind(n as u64)
         .fetch_all()
         .await?)
@@ -56,7 +55,10 @@ pub async fn poll_once(cg: &CoinGecko, ch: &clickhouse::Client, captured: usize)
     };
     let mut mints: Vec<String> = MAJORS.iter().map(|m| m.to_string()).collect();
     mints.extend(watch.iter().map(|w| w.mint.clone()));
-    mints.extend(captured_mints(ch, captured).await?);
+    // tokens traded in captured swaps that aren't on the watchlist: route hops and the other
+    // side of trades in watched pools
+    let extra = captured_mints(ch, captured, &mints).await?;
+    mints.extend(extra);
     mints.sort();
     mints.dedup();
     let cg_id_of: std::collections::HashMap<&str, &str> = watch.iter().map(|w| (w.mint.as_str(), w.cg_id.as_str())).collect();

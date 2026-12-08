@@ -76,8 +76,9 @@ pub enum PoolEvent {
     DammV2 { a_to_b: bool, input_excl_fee: u64, input_incl_fee: u64, output: u64, fees: u64, next_sqrt: u128 },
     /// Raydium CPMM `SwapEvent`: the curve's reserves just before the swap.
     Cpmm { input_vault_before: u64, output_vault_before: u64, input: u64, output: u64 },
-    /// Raydium AMM v4 `ray_log` swap: reserves before the swap (vaults minus pending PnL).
-    RayLog { coin_to_pc: bool, pool_coin: u64, pool_pc: u64 },
+    /// Raydium AMM v4 `ray_log` swap: reserves before the swap (vaults minus pending PnL), and
+    /// the swap's amounts.
+    RayLog { coin_to_pc: bool, pool_coin: u64, pool_pc: u64, amount_in: u64, amount_out: u64 },
     /// PumpSwap `BuyEvent` / `SellEvent`: the pool's vault reserves before the trade, and the
     /// trade's base and quote amounts before fees.
     PumpSwap { is_buy: bool, base_amount: u64, quote_amount: u64, pool_base: u64, pool_quote: u64 },
@@ -85,11 +86,84 @@ pub enum PoolEvent {
     PumpTrade { is_buy: bool, sol_amount: u64, token_amount: u64, virtual_sol_after: u64, virtual_token_after: u64 },
 }
 
+impl PoolEvent {
+    /// The DEXes that emit this event. Anchor discriminators hash only the event's name, so
+    /// another program's `TradeEvent` or `SwapEvent` would otherwise be read with this layout.
+    fn emitted_by(&self, dex: &str) -> bool {
+        match self {
+            PoolEvent::Whirlpool { .. } => dex == "orca_whirlpool",
+            PoolEvent::Clmm { .. } => matches!(dex, "raydium_clmm" | "pancakeswap_v3" | "byreal"),
+            PoolEvent::Dlmm { .. } => dex == "meteora_dlmm",
+            PoolEvent::DammV2 { .. } => dex == "meteora_damm_v2",
+            PoolEvent::Cpmm { .. } => dex == "raydium_cpmm",
+            PoolEvent::RayLog { .. } => dex == "raydium_amm_v4",
+            PoolEvent::PumpSwap { .. } => dex == "pumpswap",
+            PoolEvent::PumpTrade { .. } => dex == "pumpfun",
+        }
+    }
+
+    /// Amounts in and out the event reports, with and without fees where it gives both.
+    fn amounts(&self) -> Vec<(u64, u64)> {
+        match *self {
+            PoolEvent::Whirlpool { input, output, .. } => vec![(input, output)],
+            PoolEvent::Clmm { zero_for_one, amount_0, amount_1, .. } => {
+                vec![if zero_for_one { (amount_0, amount_1) } else { (amount_1, amount_0) }]
+            }
+            PoolEvent::Dlmm { amount_in, amount_out, .. } => vec![(amount_in, amount_out)],
+            PoolEvent::DammV2 { input_excl_fee, input_incl_fee, output, .. } => vec![(input_incl_fee, output), (input_excl_fee, output)],
+            PoolEvent::Cpmm { input, output, .. } => vec![(input, output)],
+            PoolEvent::RayLog { amount_in, amount_out, .. } => vec![(amount_in, amount_out)],
+            PoolEvent::PumpSwap { is_buy, base_amount, quote_amount, .. } => {
+                vec![if is_buy { (quote_amount, base_amount) } else { (base_amount, quote_amount) }]
+            }
+            PoolEvent::PumpTrade { is_buy, sol_amount, token_amount, .. } => {
+                vec![if is_buy { (sol_amount, token_amount) } else { (token_amount, sol_amount) }]
+            }
+        }
+    }
+
+    /// Whether the event reports this leg's input or output amount.
+    fn matches(&self, leg: &Leg) -> bool {
+        self.amounts()
+            .iter()
+            .any(|&(i, o)| i == leg.amount_in || i == leg.amount_in_total || o == leg.amount_out || o == leg.amount_out + leg.fee_out)
+    }
+}
+
+/// The event for a leg: of the events its invocation emitted that its DEX emits, the one whose
+/// amounts match the leg's; or the only one, when there's just one (fee accounting can make
+/// its amounts differ from the token transfers).
+fn event_for(view: &TxView, invs: &[Invocation<'_>], leg: &Leg) -> Option<PoolEvent> {
+    let evs: Vec<PoolEvent> = events_of(view, invs, leg.ord).into_iter().filter(|e| e.emitted_by(leg.dex)).collect();
+    if let Some(e) = evs.iter().find(|e| e.matches(leg)) {
+        return Some(*e);
+    }
+    match evs.as_slice() {
+        [one] => Some(*one),
+        _ => None,
+    }
+}
+
+/// The pool can't fill better than its own price before the swap (rounding aside), and the
+/// fill's shortfall from it (fee and impact) stays under half. A price outside that is not the
+/// pool's, so it is dropped rather than shown.
+fn brackets_fill(before: f64, after: Option<f64>, leg: &Leg) -> bool {
+    if leg.amount_in == 0 || leg.amount_out == 0 {
+        return false;
+    }
+    let fill = leg.amount_out as f64 / leg.amount_in as f64 * scale(leg.decimals_in, leg.decimals_out);
+    let ratio = fill / before;
+    let after_ok = after.is_none_or(|a| a <= before * (1.0 + 1e-6) && fill >= a * 0.5);
+    ratio.is_finite() && (0.5..=1.0 + 1e-3).contains(&ratio) && after_ok
+}
+
 /// Decodes one event payload (discriminator first), if it is a layout we know.
 pub fn parse(kind: LogKind, d: &[u8]) -> Option<PoolEvent> {
     if kind == LogKind::RayLog {
         // log_type 3 = SwapBaseIn, 4 = SwapBaseOut; both are 57 bytes with direction at 17 and
-        // reserves at 33 and 41. direction 1 = PC to coin, 2 = coin to PC.
+        // reserves at 33 and 41. direction 1 = PC to coin, 2 = coin to PC. SwapBaseIn has the
+        // amount in at 1 and the amount out at 49; SwapBaseOut the amount out at 9 and the
+        // amount in at 49.
         if d.len() != 57 || !matches!(d[0], 3 | 4) {
             return None;
         }
@@ -97,7 +171,8 @@ pub fn parse(kind: LogKind, d: &[u8]) -> Option<PoolEvent> {
         if !matches!(dir, 1 | 2) {
             return None;
         }
-        return Some(PoolEvent::RayLog { coin_to_pc: dir == 2, pool_coin: u64_at(d, 33)?, pool_pc: u64_at(d, 41)? });
+        let (amount_in, amount_out) = if d[0] == 3 { (u64_at(d, 1)?, u64_at(d, 49)?) } else { (u64_at(d, 49)?, u64_at(d, 9)?) };
+        return Some(PoolEvent::RayLog { coin_to_pc: dir == 2, pool_coin: u64_at(d, 33)?, pool_pc: u64_at(d, 41)?, amount_in, amount_out });
     }
     let disc: [u8; 8] = d.get(..8)?.try_into().ok()?;
     let k = discs();
@@ -247,7 +322,7 @@ pub fn dlmm_start_price(start_bin: i32, end_bin: i32, x_in_or_out: f64, y_in_or_
 /// Sets `price_before`, `price_after` and `price_source` on every leg that has a pool event.
 pub fn enrich(view: &TxView, invs: &[Invocation<'_>], legs: &mut [Leg]) {
     for leg in legs.iter_mut() {
-        let Some(event) = events_of(view, invs, leg.ord).into_iter().next() else { continue };
+        let Some(event) = event_for(view, invs, leg) else { continue };
         let (before, after, source) = match event {
             PoolEvent::Whirlpool { a_to_b, pre_sqrt, post_sqrt, .. } => {
                 let (b, a) = oriented(raw_from_sqrt(pre_sqrt as f64), Some(raw_from_sqrt(post_sqrt as f64)), a_to_b, leg);
@@ -311,7 +386,7 @@ pub fn enrich(view: &TxView, invs: &[Invocation<'_>], legs: &mut [Leg]) {
                     .then(|| output_vault_before.saturating_sub(output) as f64 / (input_vault_before + input) as f64 * k);
                 (b, a, PriceSource::Event)
             }
-            PoolEvent::RayLog { coin_to_pc, pool_coin, pool_pc } => {
+            PoolEvent::RayLog { coin_to_pc, pool_coin, pool_pc, .. } => {
                 let (r_in, r_out) = if coin_to_pc { (pool_coin, pool_pc) } else { (pool_pc, pool_coin) };
                 let k = scale(leg.decimals_in, leg.decimals_out);
                 let b = (r_in > 0).then(|| r_out as f64 / r_in as f64 * k);
@@ -354,7 +429,9 @@ pub fn enrich(view: &TxView, invs: &[Invocation<'_>], legs: &mut [Leg]) {
                 (b, a, PriceSource::Event)
             }
         };
-        if before.is_some() {
+        if let Some(b) = before
+            && brackets_fill(b, after, leg)
+        {
             leg.price_before = before;
             leg.price_after = after;
             leg.price_source = source;

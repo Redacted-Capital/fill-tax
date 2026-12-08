@@ -123,7 +123,7 @@ impl TxIn {
             slot: tx.slot,
             tx_index: tx.tx_index,
             block_time: tx.block_time,
-            signature: tx.signature.clone(),
+            signature: tx.signature.to_string(),
             trader: tx.trader.clone(),
             route: tx.route.clone(),
             fee: tx.fee,
@@ -457,8 +457,15 @@ pub fn fill_cost(tx: &TxIn, prices: &dyn PriceBook, front_moves: &HashMap<(u32, 
     let (mut venue, mut sandwich, mut fee_impact, mut unsplit) = (0.0, 0.0, 0.0, 0.0);
     let mut unpriced_legs = 0u8;
     let mut sandwiched = false;
+    // a leg through a token without a CoinGecko price can't be valued on its own, but the
+    // fill's total still can (from what the trader gave and received)
+    let mut unvalued = false;
     for l in &tx.legs {
-        let (Some(p_in), Some(p_out)) = (price(&l.mint_in), price(&l.mint_out)) else { return Err(Skip::Unpriced) };
+        let (Some(p_in), Some(p_out)) = (price(&l.mint_in), price(&l.mint_out)) else {
+            unpriced_legs = unpriced_legs.saturating_add(1);
+            unvalued = true;
+            continue;
+        };
         let a_in = ui(l.amount_in as f64, l.decimals_in);
         // fees the swap paid to third parties on the input side (protocol, creator)
         let side_fees = ui(l.amount_in_total.saturating_sub(l.amount_in) as f64, l.decimals_in) * p_in;
@@ -498,6 +505,8 @@ pub fn fill_cost(tx: &TxIn, prices: &dyn PriceBook, front_moves: &HashMap<(u32, 
     }
     let fee_impact = fee_impact + platform;
     let residual = total - venue - sandwich - fee_impact - unsplit;
+    // with an unvalued leg, what the valued legs don't explain is unsplit, not residual
+    let (unsplit, residual) = if unvalued { (unsplit + residual, 0.0) } else { (unsplit, residual) };
     let bps = |usd: f64| usd / n * 1e4;
     let landing = sol.map(|p| bps(ui((tx.priority_fee + tx.tip_lamports) as f64, 9) * p));
     let base_fee = tx.fee.saturating_sub(tx.priority_fee);
@@ -668,6 +677,29 @@ mod tests {
         let roles: Vec<Role> = r.fills.iter().map(|f| f.role).collect();
         assert!(roles.contains(&Role::SandwichFront) && roles.contains(&Role::SandwichBack));
         assert!(s.victim_loss_usd.unwrap() > 0.0);
+    }
+
+    #[test]
+    fn a_hop_through_an_unpriced_token_is_unsplit() {
+        // USDC -> MID -> TOK, where MID has no CoinGecko price: the total is known, the first
+        // leg can't be valued, the second can
+        let prices = FixedBook(HashMap::from([(USDC.to_string(), 1.0), ("TOK".to_string(), 0.5)]));
+        let mut l2 = leg("t", ("MID", 50_000_000), ("TOK", 19_800_000), (0.4, 0.399));
+        l2.ord = 1;
+        let t = tx(
+            1,
+            "t",
+            vec![leg("t", (USDC, 10_000_000), ("MID", 50_000_000), (5.0, 4.99)), l2],
+            vec![(USDC, -10_000_000), ("TOK", 19_800_000)],
+        );
+        let r = analyse_slot(&[t], &prices);
+        let f = &r.fills[0];
+        // gave $10, got 19.8 TOK = $9.90: 100 bps; no price for MID, so all of it is unsplit
+        assert_eq!(f.unpriced_legs, 2);
+        assert!((f.total_bps - 100.0).abs() < 1e-9);
+        assert!((f.unsplit_bps - 100.0).abs() < 1e-9 && f.residual_bps == 0.0);
+        let parts = f.venue_gap_bps + f.fee_impact_bps + f.sandwich_bps + f.unsplit_bps + f.residual_bps;
+        assert!((parts - f.total_bps).abs() < 1e-9);
     }
 
     #[test]

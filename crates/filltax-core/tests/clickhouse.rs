@@ -14,7 +14,7 @@ async fn stored_blobs_decode_back_to_their_transactions() {
     assert!(!rows.is_empty(), "raw_tx is empty: collect some blocks first");
     for r in &rows {
         let view = filltax_decode::compact::decode(&r.blob).unwrap_or_else(|e| panic!("{}: {e}", r.signature));
-        assert_eq!(view.signature_b58(), r.signature);
+        assert_eq!(view.signature_b58(), r.signature.to_string());
         assert_eq!((view.slot, view.tx_index), (r.slot, Some(r.tx_index)));
         assert_eq!(filltax_decode::compact::encode(&view), r.blob, "{}: re-encoding differs", r.signature);
         assert!(!filltax_decode::decode(&view).legs.is_empty(), "{}: stored but has no legs", r.signature);

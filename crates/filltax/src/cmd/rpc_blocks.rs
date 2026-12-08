@@ -46,16 +46,28 @@ pub async fn collect(cfg: &Config, ch: clickhouse::Client, a: Args) -> Result<()
         None => rpc.get_slot().await?.saturating_sub(a.slots + 5),
     };
     let (mut seen, mut kept, mut slot) = (0usize, 0usize, start);
-    let mut done = 0u64;
+    let (mut done, mut failures) = (0u64, 0u32);
     while done < a.slots {
         let block = match rpc.get_block(slot).await {
             Ok(b) if b.is_object() => b,
-            Ok(_) | Err(_) => {
-                // skipped slot (no block) or not yet available
+            // the node answered: skipped slot, or no block there (yet)
+            Ok(_) => {
                 slot += 1;
                 continue;
             }
+            Err(e) if e.to_string().contains("rpc error") => {
+                slot += 1;
+                continue;
+            }
+            // no answer (rate limit, timeout): retry the slot, but don't walk on forever
+            Err(e) => {
+                failures += 1;
+                anyhow::ensure!(failures < 3, "getBlock failed {failures} times in a row at slot {slot}: {e}");
+                tracing::warn!(slot, error = %e, "getBlock failed; retrying");
+                continue;
+            }
         };
+        failures = 0;
         let block_time = block.get("blockTime").and_then(Value::as_i64).unwrap_or(now_ms() / 1000);
         let txs = block.get("transactions").and_then(Value::as_array).cloned().unwrap_or_default();
         p.on_block(BlockRow {
@@ -87,7 +99,8 @@ pub async fn collect(cfg: &Config, ch: clickhouse::Client, a: Args) -> Result<()
                 }
             }
         }
-        p.tick().await?;
+        // the next getBlock can take longer than ClickHouse waits on an open insert
+        p.flush().await?;
         tracing::info!(slot, txs = txs.len(), "block");
         done += 1;
         slot += 1;

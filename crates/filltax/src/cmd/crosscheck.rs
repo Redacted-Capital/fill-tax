@@ -7,6 +7,7 @@ use filltax_core::Config;
 use filltax_core::coingecko::CoinGecko;
 use filltax_core::crosscheck::{OurLeg, compare, parse_trades};
 use filltax_core::rows::{CrossCheckRow, now_ms};
+use std::collections::HashSet;
 
 #[derive(clickhouse::Row, serde::Deserialize)]
 struct BusyPool {
@@ -28,12 +29,16 @@ struct LegAmounts {
 
 pub async fn run(cfg: &Config, ch: clickhouse::Client, pools: usize) -> Result<()> {
     let cg = CoinGecko::new(cfg, Some(ch.clone()), "crosscheck")?;
-    // pools named by their own account (not a program-wide authority), busiest first
+    // busiest first; with a pool list from `refresh`, only pools CoinGecko listed (others
+    // answer 404). A Demo key has no pool list, so then any pool named by its own account.
+    let listed: u64 = ch.query("SELECT count() FROM watch_pools").fetch_one().await?;
+    let only_listed =
+        if listed > 0 { "AND pool IN (SELECT pool FROM watch_pools WHERE as_of = (SELECT max(as_of) FROM watch_pools))" } else { "" };
     let busy: Vec<BusyPool> = ch
-        .query(
+        .query(&format!(
             "SELECT pool, any(dex) AS dex FROM swap_legs WHERE block_time > now() - INTERVAL 1 DAY AND NOT pool_is_authority \
-             GROUP BY pool ORDER BY count() DESC LIMIT ?",
-        )
+             {only_listed} GROUP BY pool ORDER BY count() DESC LIMIT ?"
+        ))
         .bind(pools as u64)
         .fetch_all()
         .await?;
@@ -41,9 +46,12 @@ pub async fn run(cfg: &Config, ch: clickhouse::Client, pools: usize) -> Result<(
         println!("no captured swaps in the last day: nothing to check");
         return Ok(());
     }
+    // the slots we were connected for
+    let captured: HashSet<u64> =
+        ch.query("SELECT slot FROM blocks WHERE block_time > now() - INTERVAL 2 DAY").fetch_all::<u64>().await?.into_iter().collect();
     let now = (now_ms() / 1000) as u32;
     let mut rows = Vec::new();
-    println!("{:<46} {:<16} {:>9} {:>9} {:>8} {:>8}", "pool", "dex", "CG caught", "ours in CG", "gap p50", "gap p90");
+    println!("{:<46} {:<16} {:>9} {:>9} {:>10} {:>8} {:>8}", "pool", "dex", "CG caught", "ours in CG", "CG trades", "gap p50", "gap p90");
     for p in &busy {
         let path = format!("/onchain/networks/solana/pools/{}/trades", p.pool);
         let v = match cg.get("/onchain/networks/solana/pools/trades", &path, &[]).await {
@@ -54,11 +62,19 @@ pub async fn run(cfg: &Config, ch: clickhouse::Client, pools: usize) -> Result<(
             }
         };
         let cg_trades = parse_trades(&v);
+        // signatures live in txs; look up only this pool's transactions there
         let legs: Vec<LegAmounts> = ch
             .query(
-                "SELECT signature, block_time, mint_in, mint_out, amount_in, amount_out, decimals_in, decimals_out \
-                 FROM swap_legs FINAL WHERE pool = ? AND block_time > now() - INTERVAL 2 DAY",
+                "SELECT base58Encode(t.signature) AS signature, l.block_time AS block_time, l.mint_in AS mint_in, \
+                 l.mint_out AS mint_out, l.amount_in AS amount_in, l.amount_out AS amount_out, \
+                 l.decimals_in AS decimals_in, l.decimals_out AS decimals_out \
+                 FROM (SELECT * FROM swap_legs FINAL WHERE pool = ? AND block_time > now() - INTERVAL 2 DAY) AS l \
+                 INNER JOIN (SELECT DISTINCT slot, tx_index, signature FROM txs \
+                   WHERE block_time > now() - INTERVAL 2 DAY AND (slot, tx_index) IN \
+                   (SELECT slot, tx_index FROM swap_legs WHERE pool = ? AND block_time > now() - INTERVAL 2 DAY)) AS t \
+                 ON l.slot = t.slot AND l.tx_index = t.tx_index",
             )
+            .bind(&p.pool)
             .bind(&p.pool)
             .fetch_all()
             .await?;
@@ -74,15 +90,16 @@ pub async fn run(cfg: &Config, ch: clickhouse::Client, pools: usize) -> Result<(
                 amount_out: ui(l.amount_out, l.decimals_out),
             })
             .collect();
-        let c = compare(&cg_trades, &ours);
+        let c = compare(&cg_trades, &ours, |slot| captured.contains(&slot));
         let pct = |a: u32, b: u32| if b == 0 { "n/a".to_string() } else { format!("{:.1}%", 100.0 * f64::from(a) / f64::from(b)) };
         let bps = |x: Option<f64>| x.map_or("n/a".to_string(), |g| format!("{g:.1}"));
         println!(
-            "{:<46} {:<16} {:>9} {:>9} {:>8} {:>8}",
+            "{:<46} {:<16} {:>9} {:>9} {:>10} {:>8} {:>8}",
             p.pool,
             p.dex,
             pct(c.cg_matched, c.cg_trades),
             pct(c.our_matched, c.our_legs),
+            format!("{}/{}", c.cg_trades, c.cg_trades + c.cg_outside),
             bps(c.gap_quantile(0.5)),
             bps(c.gap_quantile(0.9))
         );

@@ -4,6 +4,8 @@
 //!
 //! Trades are compared per (transaction, direction), summing several swaps of one
 //! transaction in the same direction on the pool, since either side may split or merge them.
+//! Only CoinGecko trades in slots we captured count (`block_number` is the slot on Solana), so
+//! a gap in our stream, or a short local capture, isn't mistaken for missed trades.
 
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -11,6 +13,8 @@ use std::collections::{BTreeMap, HashMap};
 #[derive(Clone, Debug, PartialEq)]
 pub struct CgTrade {
     pub tx_hash: String,
+    /// The slot, on Solana.
+    pub block_number: Option<u64>,
     pub ts: u32,
     pub from_token: String,
     pub to_token: String,
@@ -40,6 +44,7 @@ pub fn parse_trades(v: &Value) -> Vec<CgTrade> {
             let ts = chrono::DateTime::parse_from_rfc3339(a.get("block_timestamp")?.as_str()?).ok()?.timestamp();
             Some(CgTrade {
                 tx_hash: a.get("tx_hash")?.as_str()?.to_string(),
+                block_number: a.get("block_number").and_then(Value::as_u64),
                 ts: u32::try_from(ts).ok()?,
                 from_token: a.get("from_token_address")?.as_str()?.to_string(),
                 to_token: a.get("to_token_address")?.as_str()?.to_string(),
@@ -66,6 +71,8 @@ pub struct OurLeg {
 pub struct Comparison {
     pub window_start: u32,
     pub window_end: u32,
+    /// CoinGecko trades left out because they're in slots we didn't capture.
+    pub cg_outside: u32,
     pub cg_trades: u32,
     pub cg_matched: u32,
     pub our_legs: u32,
@@ -86,13 +93,15 @@ impl Comparison {
     }
 }
 
-/// Compares CoinGecko's trades with our legs over the span CoinGecko's trades cover.
-pub fn compare(cg: &[CgTrade], ours: &[OurLeg]) -> Comparison {
+/// Compares CoinGecko's trades in slots we captured with our legs over the span those trades
+/// cover.
+pub fn compare(cg: &[CgTrade], ours: &[OurLeg], captured: impl Fn(u64) -> bool) -> Comparison {
+    let (cg, outside): (Vec<&CgTrade>, Vec<&CgTrade>) = cg.iter().partition(|t| t.block_number.is_none_or(&captured));
     let (Some(start), Some(end)) = (cg.iter().map(|t| t.ts).min(), cg.iter().map(|t| t.ts).max()) else {
-        return Comparison::default();
+        return Comparison { cg_outside: outside.len() as u32, ..Default::default() };
     };
     let mut theirs: BTreeMap<(&str, &str, &str), (f64, f64)> = BTreeMap::new();
-    for t in cg {
+    for t in &cg {
         let e = theirs.entry((t.tx_hash.as_str(), t.from_token.as_str(), t.to_token.as_str())).or_default();
         e.0 += t.from_amount;
         e.1 += t.to_amount;
@@ -106,6 +115,7 @@ pub fn compare(cg: &[CgTrade], ours: &[OurLeg]) -> Comparison {
     let mut c = Comparison {
         window_start: start,
         window_end: end,
+        cg_outside: outside.len() as u32,
         cg_trades: theirs.len() as u32,
         our_legs: mine.len() as u32,
         ..Default::default()
@@ -139,6 +149,7 @@ mod tests {
         assert_eq!(t.len(), 2);
         assert_eq!(t[0].tx_hash, "0x90a746e28f4db27b2595b8ac55ef999914ed09453d5924b1424b2c050fd053c3");
         assert_eq!(t[0].ts, 1_779_941_051);
+        assert_eq!(t[0].block_number, Some(25191329));
         assert_eq!(t[0].from_amount, 0.106968578509495);
         assert_eq!(t[1].to_token, "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
         assert_eq!(t[1].volume_usd, Some(190.994179494001));
@@ -166,9 +177,14 @@ mod tests {
                 amount_out: 1.0,
             },
         ];
-        let c = compare(&t, &ours);
-        assert_eq!((c.cg_trades, c.cg_matched, c.our_legs, c.our_matched), (2, 1, 2, 1));
+        let c = compare(&t, &ours, |_| true);
+        assert_eq!((c.cg_trades, c.cg_matched, c.our_legs, c.our_matched, c.cg_outside), (2, 1, 2, 1, 0));
         assert!((c.gaps_bps[0] - 1.0).abs() < 0.01, "{:?}", c.gaps_bps);
         assert_eq!((c.window_start, c.window_end), (t[1].ts, t[0].ts));
+
+        // a CoinGecko trade in a slot we didn't capture is left out, and so is its time span
+        let c = compare(&t, &ours, |slot| slot == 25191329);
+        assert_eq!((c.cg_trades, c.cg_matched, c.cg_outside), (1, 1, 1));
+        assert_eq!((c.window_start, c.window_end), (t[0].ts, t[0].ts));
     }
 }
