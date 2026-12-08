@@ -1,0 +1,8 @@
+<!--
+  Listen on localhost only. Install as /etc/clickhouse-server/config.d/filltax-listen.xml.
+  (Not used with docker compose, which publishes the port on the host's 127.0.0.1 instead.)
+-->
+<clickhouse>
+    <listen_host replace="1">127.0.0.1</listen_host>
+    <listen_host>::1</listen_host>
+</clickhouse>

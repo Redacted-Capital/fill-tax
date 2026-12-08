@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = ["crates/filltax-decode", "crates/filltax-core", "crates/filltax"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/Redacted-Capital/fill-tax"
+rust-version = "1.90"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bs58 = "0.5"
+base64 = "0.22"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
+futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
+clickhouse = { version = "=0.15.3", default-features = false, features = ["lz4", "inserter"] }
+yellowstone-grpc-client = "=17.0.0"
+yellowstone-grpc-proto = { version = "=14.0.1", default-features = false }
+tonic = { version = "0.14", features = ["tls-native-roots", "zstd", "gzip"] }
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+dotenvy = "0.15"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+filltax-decode = { path = "crates/filltax-decode" }
+filltax-core = { path = "crates/filltax-core" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+debug = 1

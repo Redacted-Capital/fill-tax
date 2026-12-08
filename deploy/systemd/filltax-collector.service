@@ -1,0 +1,34 @@
+[Unit]
+Description=Fill Tax collector (Yellowstone gRPC -> ClickHouse)
+Documentation=https://github.com/Redacted-Capital/fill-tax/blob/main/docs/DEPLOY.md
+After=network-online.target clickhouse-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@REPO@
+EnvironmentFile=@REPO@/.env
+Environment=RUST_LOG=info
+ExecStart=@REPO@/target/release/filltax collect --source grpc
+Restart=always
+RestartSec=5
+# resource caps: this host also runs other services
+Nice=10
+MemoryMax=1G
+CPUQuota=100%
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+# hardening: reads its folder, writes nothing on disk (all output goes to ClickHouse)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

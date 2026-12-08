@@ -1,0 +1,25 @@
+# Local development and judging: a ClickHouse for Fill Tax, reachable from this machine only.
+# Not used on the production host (ClickHouse is installed directly there; see docs/DEPLOY.md).
+#
+#   cp env.example .env     # set CLICKHOUSE_PASSWORD
+#   docker compose up -d clickhouse
+#   cargo run --release -- migrate
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.8.54.12
+    environment:
+      CLICKHOUSE_DB: ${CLICKHOUSE_DATABASE:-fill_tax}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-filltax_writer}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?set CLICKHOUSE_PASSWORD in .env}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "0"
+    ports:
+      - "127.0.0.1:8123:8123"
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - ./deploy/clickhouse/config.d/filltax.xml:/etc/clickhouse-server/config.d/filltax.xml:ro
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    restart: unless-stopped
+
+volumes:
+  clickhouse-data:

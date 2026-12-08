@@ -1,0 +1,51 @@
+<!--
+  Fill Tax settings for clickhouse-server on a shared host.
+  Install as /etc/clickhouse-server/config.d/filltax.xml (see docs/DEPLOY.md); docker compose
+  mounts it too. Localhost-only listening is in filltax-listen.xml (server only).
+  - native TCP on 19000 instead of 9000
+  - memory capped so it can't starve other services
+  - system log tables limited so they can't fill the disk
+-->
+<clickhouse>
+    <!-- Native protocol (clickhouse-client) off the default 9000, which other services on a
+         shared host often use and could lose to ClickHouse after a reboot. Fill Tax itself
+         only uses HTTP (8123). Admin access: clickhouse-client with port 19000. -->
+    <tcp_port>19000</tcp_port>
+    <mysql_port remove="1"/>
+    <postgresql_port remove="1"/>
+    <interserver_http_port remove="1"/>
+
+    <!-- 4 GiB for the whole server; systemd MemoryMax (5G) is the hard backstop -->
+    <max_server_memory_usage>4294967296</max_server_memory_usage>
+    <mark_cache_size>536870912</mark_cache_size>
+    <!-- CPU is capped by the systemd drop-in (CPUQuota=200%). Don't lower background_pool_size:
+         below the merge-tree defaults the server refuses to start. -->
+
+    <logger>
+        <level>warning</level>
+        <size>100M</size>
+        <count>3</count>
+    </logger>
+
+    <query_log>
+        <ttl>event_date + INTERVAL 3 DAY DELETE</ttl>
+    </query_log>
+    <part_log remove="1"/>
+    <trace_log remove="1"/>
+    <metric_log remove="1"/>
+    <query_metric_log remove="1"/>
+    <asynchronous_metric_log remove="1"/>
+    <text_log remove="1"/>
+    <latency_log remove="1"/>
+    <error_log remove="1"/>
+    <processors_profile_log remove="1"/>
+    <opentelemetry_span_log remove="1"/>
+    <session_log remove="1"/>
+    <query_thread_log remove="1"/>
+    <query_views_log remove="1"/>
+    <asynchronous_insert_log remove="1"/>
+    <backup_log remove="1"/>
+    <blob_storage_log remove="1"/>
+    <s3queue_log remove="1"/>
+    <background_schedule_pool_log remove="1"/>
+</clickhouse>
