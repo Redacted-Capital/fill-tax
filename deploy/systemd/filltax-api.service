@@ -1,0 +1,37 @@
+[Unit]
+Description=Fill Tax API and web app (read-only, localhost; the HTTPS proxy in front serves it)
+Documentation=https://github.com/Redacted-Capital/fill-tax/blob/main/docs/DEPLOY.md
+After=network-online.target clickhouse-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@REPO@
+EnvironmentFile=@REPO@/.env
+Environment=RUST_LOG=info
+# API_LISTEN (default 127.0.0.1:8095) must be a loopback address; WEB_DIR defaults to web/dist
+ExecStart=@REPO@/target/release/filltax api
+Restart=always
+RestartSec=10
+# resource caps: this host also runs other services
+Nice=5
+MemoryMax=256M
+CPUQuota=50%
+TasksMax=64
+IOSchedulingClass=best-effort
+IOSchedulingPriority=5
+# hardening: reads its folder, writes nothing on disk
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

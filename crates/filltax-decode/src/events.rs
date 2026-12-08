@@ -227,13 +227,20 @@ pub fn parse(kind: LogKind, d: &[u8]) -> Option<PoolEvent> {
         });
     }
     if (disc == k.buy_event || disc == k.sell_event) && d.len() >= 72 {
-        // timestamp, base amount, quote limit, user reserves (2), pool base, pool quote, quote amount
+        // timestamp, base amount, quote limit, user reserves (2), pool base, pool quote, quote
+        // amount, LP fee bps, LP fee, protocol fee bps, protocol fee, quote with LP fee, ...
+        let is_buy = disc == k.buy_event;
+        // A buy's amount on the curve is the quote with LP fee less the LP fee. In `buy` events
+        // that equals the quote amount field, but `buy_exact_quote_in` puts the user's whole
+        // spend (fees included) there instead.
+        let curve_quote = || u64_at(d, 104)?.checked_sub(u64_at(d, 80)?).filter(|q| *q > 0);
+        let quote_amount = if is_buy { curve_quote().or(u64_at(d, 64))? } else { u64_at(d, 64)? };
         return Some(PoolEvent::PumpSwap {
-            is_buy: disc == k.buy_event,
+            is_buy,
             base_amount: u64_at(d, 16)?,
             pool_base: u64_at(d, 48)?,
             pool_quote: u64_at(d, 56)?,
-            quote_amount: u64_at(d, 64)?,
+            quote_amount,
         });
     }
     if disc == k.trade_event && d.len() >= 129 {

@@ -61,7 +61,7 @@ pub fn token_accounts(view: &TxView) -> HashMap<u8, TokenAcct> {
     m
 }
 
-fn u64_at(d: &[u8], at: usize) -> Option<u64> {
+pub(crate) fn u64_at(d: &[u8], at: usize) -> Option<u64> {
     d.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()))
 }
 

@@ -10,12 +10,14 @@ prices each fill against CoinGecko's price for the token, in basis points, and s
 - **sandwich loss**: what a same-slot front-run on the same pool took;
 - **landing cost**: priority fee and tip, by landing service.
 
-The aim is a pre-trade check: for a token and a size, the expected all-in cost, the cheapest
-route seen and how often trades get sandwiched.
+The headline is a pre-trade check: for a token and a size, the all-in cost that trades like it
+paid, the cheapest route and venue seen, how often they got sandwiched, and a slippage setting.
+A cost index, token pages and a daily cross-check against CoinGecko's trade feed sit beside it,
+and every figure links to the transactions behind it.
 
-> Status: in development for the Superteam Earn × CoinGecko "Long Tail" hackathon. This
-> README grows with the project. Setup, CoinGecko and Solana usage, and screenshots come with
-> the web app.
+> Status: in development for the Superteam Earn × CoinGecko "Long Tail" hackathon. Collection,
+> the cost split, the API and the web app work against real mainnet blocks; the hosted index
+> and the submission material (screenshots, video) come next.
 
 ## How it works
 
@@ -26,6 +28,7 @@ Yellowstone gRPC ── collect ──> raw_tx, txs, swap_legs, blocks, collecto
                                   (ClickHouse, localhost only)
 txs + swap_legs + prices ── costs ──> fill_costs, sandwiches
 CoinGecko pool trades ── crosscheck ──> cross_check_daily
+fill_costs, sandwiches, cross_check_daily ── api (read-only) ──> web app
 ```
 
 ### The watchlist
@@ -57,7 +60,11 @@ polls). Its cost is in basis points of the value given:
 - **sandwich loss**: how far a same-slot front-run moved the pool's price before the trade. A
   sandwich is a buy and a sell on one pool by the same wallet, the sell returning more than
   the buy cost, with someone else's trade in between;
-- **landing cost**: priority fee plus tip, and which landing service the tip went to.
+- **landing cost**: priority fee plus tip, and which landing service the tip went to. The
+  5,000-lamport base fee per signature is left out: every transaction pays it.
+
+Rent the trader deposits for accounts they create and keep (token accounts, a DEX's per-user
+account) is refundable, so it is not counted as a cost.
 
 Swaps on pools whose price before the trade can't be read (prop AMMs, order books) are shown
 as **unsplit** (venue gap and fee+impact together), and so are routes through a token without a
@@ -72,11 +79,18 @@ The pool's price before each swap comes from its vault balances (constant-produc
 from the pool's own swap event: Orca Whirlpool, Raydium CLMM and its forks (PancakeSwap v3,
 Byreal), Meteora DLMM and DAMM v2, Raydium CPMM and AMM v4, Pump.fun and PumpSwap. Many
 PumpSwap pools trade on a larger reserve than their vaults hold, so their price is read from the
-curve through each trade rather than from the vaults. An event is used only from the DEX that
+curve through each trade rather than from the vaults; for buys that name the SOL to spend
+(`buy_exact_quote_in`), the amount is read from the curve too, since the event's own field holds
+the cap. An event is used only from the DEX that
 emits it (Anchor events with the same name share a discriminator), and a pool price that
 doesn't bracket the swap's own fill is dropped. Not priced yet (so unsplit): Raydium
 LaunchLab, Meteora DBC, and Pump.fun curves quoted in a token other than SOL; in five saved
 mainnet blocks they were under 1% of swap legs.
+
+A fill whose total cost or venue gap is beyond ±2,000 bps is an **outlier**: usually a dust
+trade, a route through a token priced off a thin pool, or a transaction we decode only in part.
+Outliers are left out of medians and rankings and listed separately, so they can be checked one
+by one.
 
 ### The cross-check
 
@@ -89,6 +103,52 @@ On Pump.fun and some PumpSwap pools CoinGecko lists the pool-side amounts before
 fees, where we record what the trader paid and got; the difference there is the fee (0.77% on
 the pools we checked).
 
+## The web app
+
+- **Check a trade** (`/`): pick a token (symbol or mint), a size in USD and buy or sell. It
+  shows the median all-in cost of watchlist fills of about that size over the last 7 days, the
+  p75 and p90, where the cost goes, the cheapest route and venue, how often fills got sandwiched
+  and what that cost, and a slippage setting. Rules:
+  - the size band is the narrowest of ×2, ×4 and ×10 around the size that has at least 30
+    fills; failing that the ×10 band if it has 5, and otherwise all sizes, with a warning;
+  - a cheapest route or venue is named only when at least two have 5 fills or more;
+  - the slippage setting is p90 − p50 of fee + impact + sandwich loss on fully priced fills of
+    that size, rounded up to 5 bps and at least 10 bps, and only from 20 fills. A quote already
+    includes the typical fee and impact, so the tolerance covers the gap between a typical fill
+    and a bad one.
+- **Cost index** (`/index`): median all-in cost by size, route, DEX and hour of the day; the
+  worst-priced tokens; every token's figures.
+- **Token pages**, **fills** (filterable, each with its legs and a Solscan link),
+  **sandwiches**, **cross-check** (`/trust`: how our capture and CoinGecko's trade feed
+  agree), and **method**.
+
+Headlines are medians; the split shows averages, since the averages of the parts add up to the
+average total. Groups with fewer than 5 fills show no median. CoinGecko figures carry
+CoinGecko's or GeckoTerminal's attribution; the costs are labelled as computed by Fill Tax.
+
+### The API
+
+`filltax api` serves the web app and a read-only JSON API from ClickHouse's read-only user. It
+listens on 127.0.0.1:8095 (`API_LISTEN`) and refuses a non-loopback address unless given
+`--allow-non-loopback`; caches each answer for a minute (`API_CACHE_S`); runs at most four
+queries at a time; and makes no CoinGecko calls.
+
+| Endpoint | Returns |
+|---|---|
+| `/api/health` | times of the latest block, fill, price poll and cost run, and the watchlist's date and size |
+| `/api/check?token=&usd=&side=` | the pre-trade check |
+| `/api/summary`, `/api/tokens` | totals, and figures per token |
+| `/api/token/{mint}` | one token: its watchlist entry, latest CoinGecko price and figures |
+| `/api/breakdown?by=size\|route\|dex\|hour\|side\|day` | figures per group |
+| `/api/fills` | the fills behind any figure, paged and sorted |
+| `/api/sandwiches` | sandwiches found: pool, attacker, front and back transactions, victims and their loss |
+| `/api/crosscheck` | the daily cross-check per pool |
+
+Filters, on every endpoint where they fit: `days` (1–30), `token`, `side`, `size`, `min_usd`,
+`max_usd`, `route`, `dex`, `hour`, `sandwiched`, `unsplit`, `outliers=exclude|only|include`.
+
+## Code layout
+
 - `crates/filltax-decode`: turns a Solana transaction into swap legs and a fill summary. It has
   no network or database code. Legs are found generically, from the token and SOL movements
   under each program invocation, so new DEXes and prop AMMs show up without per-DEX code. It
@@ -98,7 +158,8 @@ the pools we checked).
   cost maths (`costs.rs`: sandwich detection and the split; `crosscheck.rs`). Every CoinGecko
   call is rate-limited, retried, checked against a monthly credit cap and recorded in
   `cg_calls`.
-- `crates/filltax`: the `filltax` command.
+- `crates/filltax`: the `filltax` command, and the API (`src/api`).
+- `web/`: the web app (Vue 3, Vite, Vuetify).
 - `schema/`: ClickHouse tables. `deploy/`: server config and systemd units. `docs/DEPLOY.md`:
   how to run it on a server.
 
@@ -123,6 +184,17 @@ cargo run --release -- storage
 The results are in ClickHouse (`fill_costs`, `sandwiches`, `cross_check_daily`). Prices from a
 single poll are minutes away from the blocks; each fill records how far (`price_age_s`).
 
+To browse them in the web app (Node 20+):
+
+```sh
+(cd web && npm ci --ignore-scripts && npm run build)
+cargo run --release -- api                                                # http://127.0.0.1:8095
+```
+
+Set `CLICKHOUSE_READER_USER` and `CLICKHOUSE_READER_PASSWORD` to use the read-only user;
+without them the API uses the writer's login, read-only. For work on the pages, run
+`npm run dev` in `web/` beside the API: Vite serves on port 5173 and forwards `/api`.
+
 ### What needs a paid CoinGecko plan
 
 | Command | Demo key (`COINGECKO_PLAN=demo`) | Paid plan (Analyst and up) |
@@ -133,7 +205,7 @@ single poll are minutes away from the blocks; each fill records how far (`price_
 | `crosscheck` | each pool's last 300 trades from the past 24 hours | same |
 | `refresh` (the watchlist) | not available: it uses the pools and coins megafilters | yes |
 | `credits --remote` | not available (`/key`) | yes |
-| `collect`, `migrate`, `coverage`, `storage`, `fixture*` | no CoinGecko calls | same |
+| `collect`, `migrate`, `coverage`, `storage`, `fixture*`, `api` | no CoinGecko calls | same |
 
 The hosted index runs on a paid plan. With a Demo key, `poll --captured N` stands in for the
 watchlist.
@@ -147,6 +219,7 @@ watchlist.
 | `filltax poll [--once] [--captured N]` | CoinGecko prices for the watchlist (and the N most-swapped captured tokens) |
 | `filltax costs [--minutes M]` | price captured fills against CoinGecko, split the cost, find sandwiches |
 | `filltax crosscheck [--pools N]` | compare our capture with CoinGecko's trade feed for the busiest pools |
+| `filltax api` | the read-only API and the web app, on 127.0.0.1:8095 |
 | `filltax collect --source grpc` | capture watchlist swaps from a Yellowstone gRPC stream |
 | `filltax collect --source rpc-blocks` | the same pipeline fed by JSON-RPC `getBlock` |
 | `filltax check-grpc [--test-filter]` | connect, receive one transaction update, exit |
@@ -167,12 +240,26 @@ watchlist.
 - Landing-service tip accounts: `data/tip_accounts.csv`, each from the provider's own docs
   (source link per row).
 
+## Known issues
+
+- When two wallets sign one transaction and trade the same pool (one buys, the other sells),
+  the other signer's leg is counted in the fee payer's split. The total is right; fee + impact
+  and the residual are off by the other leg.
+- Some arbitrage round trips show a leg in reverse through a pool account the transaction only
+  reads. These transactions are arb-like and left out of fills, but their legs are in
+  `swap_legs`.
+- Meteora DLMM pools run by the `meteora_dlmm_pro` program emit no swap event we read yet, so
+  their fills are unsplit.
+- Tokens on the CEX-listed list come from CoinGecko's coins megafilter, which gives no pool
+  liquidity; their pages show none.
+
 ## Development
 
 ```sh
 cargo test --workspace          # decoder invariants and pool prices on real transactions, the cost
                                 # split and sandwich detection on whole mainnet blocks, parsers
 cargo clippy --all-targets -- -D warnings
+(cd web && npm run build)       # type-checks the web app, then builds it
 scripts/check-secrets.sh        # before every commit
 ```
 

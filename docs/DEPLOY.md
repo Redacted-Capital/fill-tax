@@ -1,7 +1,7 @@
 # Deploying Fill Tax on a Linux server
 
-This guide covers the collector, the price poller, the daily watchlist refresh, and the cost and
-cross-check timers. They run on one Linux host next to a ClickHouse server that listens on
+This guide covers the collector, the price poller, the daily watchlist refresh, the cost and
+cross-check timers, and the read-only API that serves the web app. They run on one Linux host next to a ClickHouse server that listens on
 localhost only. It assumes a systemd-based Debian or Ubuntu host that may also run other
 services: every Fill Tax process has a memory and CPU cap, and ClickHouse does too.
 
@@ -13,8 +13,9 @@ Run each step on its own and check its output before going on.
 df -h / /var/lib /home          # room for data: about 3–10 GB a day of collection (see "Disk" below)
 free -g                         # ClickHouse is capped at 5 GB, Fill Tax services at ~1.5 GB
 systemctl list-units --type=service | grep -i clickhouse   # an existing ClickHouse? stop and plan first
-sudo ss -ltnp | grep -E ':(8123|19000)\b'                  # must print nothing: ClickHouse's HTTP and native ports
+sudo ss -ltnp | grep -E ':(8123|19000|8095)\b'             # must print nothing: ClickHouse's HTTP and native ports, the API's port
 rustc --version                 # 1.90 or newer (https://rustup.rs)
+node --version                  # 20 or newer builds the web app here; without it, build it elsewhere (step 8)
 ```
 
 If a ClickHouse server already runs on the host for something else, don't follow steps 2 and 3:
@@ -126,6 +127,7 @@ sudo systemctl enable --now filltax-costs.timer filltax-crosscheck.timer
 | `filltax-refresh` + `.timer` | watchlist and pool list, daily at 03:10 UTC (about 380 credits) | 256M | 25% |
 | `filltax-costs` + `.timer` | fill costs and sandwiches, every 10 minutes (last 20 minutes each run) | 512M | 50% |
 | `filltax-crosscheck` + `.timer` | CoinGecko trade-feed check of 20 pools, daily at 04:20 UTC (20 credits) | 256M | 25% |
+| `filltax-api` | read-only API and the web app on 127.0.0.1:8095 (step 8); no CoinGecko calls | 256M | 50% |
 | `clickhouse-server` (drop-in) | database | 5G | 200% |
 
 ## 7. After an hour: set the raw retention
@@ -146,6 +148,24 @@ target/release/filltax migrate
 
 The collector also guards the disk itself. Below `RAW_PAUSE_FREE_GB` free it stops storing raw
 transactions, and below `HALT_FREE_GB` it stops inserting.
+
+## 8. The API and the web app
+
+The API reads ClickHouse as the read-only user (`CLICKHOUSE_READER_USER`) and serves the built
+web app from `web/dist`. It listens on a loopback address only (`API_LISTEN`, default
+`127.0.0.1:8095`) and refuses anything else, so it is reached only through the HTTPS proxy in
+front of it. Responses are cached for a minute (`API_CACHE_S`) and at most four queries run at a
+time. It makes no CoinGecko calls, so visitors spend no credits.
+
+```sh
+(cd web && npm ci --ignore-scripts && npm run build)    # writes web/dist
+sudo systemctl enable --now filltax-api.service
+curl -s http://127.0.0.1:8095/api/health                # last block, price poll and cost run
+```
+
+Without Node on the host, run `cd web && npm ci && npm run build` on another machine and copy
+`web/dist` into the checkout's `web/` folder. The HTTPS proxy then forwards the site's hostname
+to `http://127.0.0.1:8095`.
 
 ## Disk
 
@@ -201,7 +221,8 @@ Ways to cut it further:
 git pull
 systemd-run --user --scope -p CPUQuota=200% -p MemoryMax=6G nice cargo build --release -j2
 target/release/filltax migrate
-sudo systemctl restart filltax-collector filltax-poller
+(cd web && npm ci --ignore-scripts && npm run build)
+sudo systemctl restart filltax-collector filltax-poller filltax-api
 ```
 
 The costs and cross-check timers pick up the new binary on their next run. To recompute

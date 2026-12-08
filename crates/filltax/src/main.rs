@@ -1,9 +1,11 @@
+mod api;
 mod cmd;
 mod rpc;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use filltax_core::{Config, ch};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -105,6 +107,20 @@ enum Cmd {
     },
     /// Disk used per table and a projection to judging day.
     Storage,
+    /// Serve the read-only API and the web app (web/dist).
+    Api {
+        /// Address to listen on; loopback only unless --allow-non-loopback.
+        #[arg(long, env = "API_LISTEN", default_value = "127.0.0.1:8095")]
+        listen: SocketAddr,
+        /// The built web app.
+        #[arg(long, env = "WEB_DIR", default_value = "web/dist")]
+        web_dir: PathBuf,
+        /// Seconds an API response is cached (in memory and by browsers).
+        #[arg(long, env = "API_CACHE_S", default_value_t = 60)]
+        cache_s: u64,
+        #[arg(long)]
+        allow_non_loopback: bool,
+    },
     /// Save whole blocks' swap transactions as test blocks (by slot, or recent ones with a sandwich).
     FixtureBlock {
         #[arg(long = "slot")]
@@ -188,6 +204,9 @@ async fn main() -> Result<()> {
         Cmd::Crosscheck { pools } => cmd::crosscheck::run(&cfg, db, pools).await,
         Cmd::Credits { remote } => cmd::report::credits(&cfg, &db, remote).await,
         Cmd::Storage => cmd::report::storage(&cfg, &db).await,
+        Cmd::Api { listen, web_dir, cache_s, allow_non_loopback } => {
+            api::run(&cfg, api::Args { listen, web_dir, cache_s, allow_non_loopback }).await
+        }
         Cmd::Fixture { .. } | Cmd::FixtureBlock { .. } => unreachable!(),
     }
 }

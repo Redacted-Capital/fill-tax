@@ -24,7 +24,7 @@ pub use summary::Summary;
 pub use view::TxView;
 
 /// Bumped whenever decoding output changes; stored with every row so re-decoded rows win.
-pub const DECODER_VERSION: u16 = 3;
+pub const DECODER_VERSION: u16 = 4;
 
 #[derive(Clone, Debug)]
 pub struct Decoded {

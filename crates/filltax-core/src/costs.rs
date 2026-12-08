@@ -30,6 +30,17 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// Bumped whenever the cost maths changes.
 pub const COST_VERSION: u16 = 1;
 
+/// Fills whose total cost or venue gap is beyond this many bps either way are left out of
+/// medians and rankings and listed as outliers. That far from CoinGecko's price, the reference
+/// itself is the likely problem (a stale or thin-pool price, a token quoted in another token
+/// whose own price is off), not what the trader paid.
+pub const OUTLIER_BPS: f64 = 2000.0;
+
+/// Whether a fill is an outlier in the sense of [`OUTLIER_BPS`].
+pub fn is_outlier(total_bps: f64, venue_gap_bps: f64) -> bool {
+    !(total_bps.abs() <= OUTLIER_BPS && venue_gap_bps.abs() <= OUTLIER_BPS)
+}
+
 /// A fill's other balance changes are dust if worth less than this share of the given side.
 const DUST_SHARE: f64 = 0.01;
 /// SOL sent outside the swaps (bot and router fees) counts as a fee up to this share of the

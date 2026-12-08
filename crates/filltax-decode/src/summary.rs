@@ -2,7 +2,7 @@
 
 use crate::landing::tip_book;
 use crate::legs::Leg;
-use crate::movements::{Asset, Movement, TokenAcct};
+use crate::movements::{Asset, Movement, TokenAcct, u64_at};
 use crate::programs::Registry;
 use crate::pubkey::Pubkey;
 use crate::tree::Invocation;
@@ -35,7 +35,8 @@ pub struct Summary {
     /// "direct", an aggregator id, "other" (a custom program) or "none" (no legs).
     pub route: &'static str,
     /// Trader's net change per mint; native SOL is merged into wSOL with fees, tips and
-    /// token-account rent taken out, so it shows only what was traded.
+    /// rent for accounts the trader opens (token accounts, a DEX's per-user account) taken out,
+    /// so it shows only what was traded.
     pub deltas: Vec<(Pubkey, i128)>,
     pub sol_raw_delta: i64,
     pub rent_net: i64,
@@ -170,6 +171,25 @@ pub fn summarize(view: &TxView, invs: &[Invocation<'_>], moves: &[Movement], tok
             (None, Some(amt)) if c.pre == 0 => rent_net += c.post as i64 - if native { amt as i64 } else { 0 },
             (Some(amt), None) if c.post == 0 => rent_net -= c.pre as i64 - if native { amt as i64 } else { 0 },
             _ => {}
+        }
+    }
+    // rent for other accounts the trader creates and keeps (a DEX's per-user account, say):
+    // a deposit like token-account rent, not a trade cost. Token accounts are counted above.
+    for inv in invs.iter().filter(|i| key(i.program_idx) == Some(reg.system)) {
+        let d = inv.data;
+        let lamports = match d.get(0..4).map(|b| u32::from_le_bytes(b.try_into().unwrap())) {
+            // CreateAccount: lamports, space, owner
+            Some(0) => u64_at(d, 4),
+            // CreateAccountWithSeed: base, seed (u64 length + bytes), lamports, space, owner
+            Some(3) => u64_at(d, 36).and_then(|n| usize::try_from(n).ok()).and_then(|n| u64_at(d, 44usize.checked_add(n)?)),
+            _ => None,
+        };
+        let (Some(lamports), Some(&funder), Some(&new)) = (lamports, inv.accounts.first(), inv.accounts.get(1)) else { continue };
+        if funder != trader_idx || token_like.contains(&new) {
+            continue;
+        }
+        if let Some(c) = view.sol_change(new).filter(|c| c.pre == 0) {
+            rent_net += lamports.min(c.post) as i64;
         }
     }
     let fee_back = if trader == fee_payer { view.fee as i64 } else { 0 };

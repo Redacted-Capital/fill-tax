@@ -51,6 +51,7 @@ pub async fn run(cfg: &Config, ch: clickhouse::Client, a: Args) -> Result<()> {
 
     let (mut fills, mut sandwiches, mut skipped) = (0usize, 0usize, HashMap::<Skip, usize>::new());
     let mut totals: Vec<f64> = Vec::new();
+    let mut outliers = 0usize;
     let mut t = from;
     while t < to {
         let t2 = (t + CHUNK_S).min(to);
@@ -79,7 +80,11 @@ pub async fn run(cfg: &Config, ch: clickhouse::Client, a: Args) -> Result<()> {
                 *skipped.entry(k).or_default() += n;
             }
             for f in r.fills.iter().filter(|f| watch.is_empty() || watch.contains(&f.token)) {
-                totals.push(f.total_bps);
+                if filltax_core::costs::is_outlier(f.total_bps, f.venue_gap_bps) {
+                    outliers += 1;
+                } else {
+                    totals.push(f.total_bps);
+                }
                 fill_rows.push(FillCostRow::from_cost(f, computed_at));
             }
             sandwich_rows.extend(r.sandwiches.iter().map(|s| SandwichRow::from_sandwich(s, computed_at)));
@@ -93,7 +98,10 @@ pub async fn run(cfg: &Config, ch: clickhouse::Client, a: Args) -> Result<()> {
     }
     totals.sort_by(f64::total_cmp);
     let median = totals.get(totals.len() / 2).map_or("n/a".to_string(), |m| format!("{m:.1} bps"));
-    println!("{fills} fills priced, {sandwiches} sandwiches, median total cost {median}");
+    let bound = filltax_core::costs::OUTLIER_BPS;
+    println!(
+        "{fills} fills priced, {sandwiches} sandwiches, median total cost {median} ({outliers} outliers beyond ±{bound} bps left out)"
+    );
     let mut sk: Vec<_> = skipped.into_iter().collect();
     sk.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
     for (k, n) in sk {
