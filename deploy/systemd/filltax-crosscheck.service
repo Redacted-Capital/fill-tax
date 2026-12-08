@@ -1,0 +1,28 @@
+[Unit]
+Description=Fill Tax daily cross-check against CoinGecko trades
+Documentation=https://github.com/Redacted-Capital/fill-tax/blob/main/docs/DEPLOY.md
+After=network-online.target clickhouse-server.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@USER@
+WorkingDirectory=@REPO@
+EnvironmentFile=@REPO@/.env
+Environment=RUST_LOG=info
+ExecStart=@REPO@/target/release/filltax crosscheck --pools 20
+TimeoutStartSec=15min
+Nice=10
+MemoryMax=256M
+CPUQuota=25%
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes

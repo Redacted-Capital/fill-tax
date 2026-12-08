@@ -4,7 +4,7 @@
 use crate::rpc::Rpc;
 use anyhow::{Context, Result};
 use filltax_core::Config;
-use filltax_core::coingecko::CoinGecko;
+use filltax_core::coingecko::{CoinGecko, PaidPlanOnly};
 use filltax_core::watch;
 use filltax_decode::programs::{Registry, USDC};
 use filltax_decode::rpc_json::from_rpc_json;
@@ -103,11 +103,11 @@ pub async fn storage(cfg: &Config, ch: &clickhouse::Client) -> Result<()> {
         .await
         .context("reading system.parts (the user needs SELECT on system.parts)")?;
     let now = filltax_core::rows::now_ms() / 1000;
-    println!("{:<16} {:>12} {:>10} {:>10} {:>12}", "table", "rows", "GB now", "GB/day", "GB 22 Dec");
+    println!("{:<18} {:>12} {:>8} {:>10} {:>10} {:>12}", "table", "rows", "B/row", "GB now", "GB/day", "GB 22 Dec");
     let (mut tot_now, mut tot_day, mut tot_proj) = (0.0, 0.0, 0.0);
     for p in &parts {
         let time_col = match p.table.as_str() {
-            "raw_tx" | "txs" | "swap_legs" | "blocks" => "block_time",
+            "raw_tx" | "txs" | "swap_legs" | "blocks" | "fill_costs" | "sandwiches" => "block_time",
             "prices" | "cg_calls" => "ts",
             "collector_stats" => "minute",
             _ => "",
@@ -134,9 +134,10 @@ pub async fn storage(cfg: &Config, ch: &clickhouse::Client) -> Result<()> {
         }
         tot_now += gb;
         let fmt = |x: f64, prec: usize| if x.is_finite() { format!("{x:.prec$}") } else { "n/a".to_string() };
-        println!("{:<16} {:>12} {:>10.2} {:>10} {:>12}", p.table, p.rows, gb, fmt(per_day, 2), fmt(proj, 1));
+        let per_row = if p.rows > 0 { p.bytes as f64 / p.rows as f64 } else { 0.0 };
+        println!("{:<18} {:>12} {:>8.0} {:>10.2} {:>10} {:>12}", p.table, p.rows, per_row, gb, fmt(per_day, 2), fmt(proj, 1));
     }
-    println!("{:<16} {:>12} {:>10.2} {:>10.2} {:>12.1}", "total", "", tot_now, tot_day, tot_proj);
+    println!("{:<18} {:>12} {:>8} {:>10.2} {:>10.2} {:>12.1}", "total", "", "", tot_now, tot_day, tot_proj);
     let free = filltax_core::ch::free_bytes(ch).await? as f64 / GB;
     println!(
         "free on ClickHouse's disk: {free:.0} GB; raw TTL {} days; raw pauses below {} GB free, inserts halt below {} GB",
@@ -175,8 +176,13 @@ pub async fn credits(cfg: &Config, ch: &clickhouse::Client, remote: bool) -> Res
     println!("today: {today} credits");
     if remote {
         let cg = CoinGecko::new(cfg, Some(ch.clone()), "credits")?;
-        let v = cg.key_info().await?;
-        println!("CoinGecko /key: {}", serde_json::to_string_pretty(&v)?);
+        match cg.key_info().await {
+            Ok(v) => println!("CoinGecko /key: {}", serde_json::to_string_pretty(&v)?),
+            Err(e) if e.downcast_ref::<PaidPlanOnly>().is_some() => {
+                println!("{e}: see your usage in CoinGecko's developer dashboard instead")
+            }
+            Err(e) => return Err(e),
+        }
     }
     Ok(())
 }
@@ -193,8 +199,21 @@ pub async fn check_clickhouse(cfg: &Config, ch: &clickhouse::Client) -> Result<(
         filltax_core::config::host_only(&cfg.clickhouse_url),
         cfg.clickhouse_database
     );
-    let expected =
-        ["blocks", "cg_calls", "collector_stats", "prices", "raw_tx", "swap_legs", "tip_accounts", "txs", "watch_pools", "watchlist"];
+    let expected = [
+        "blocks",
+        "cg_calls",
+        "collector_stats",
+        "cross_check_daily",
+        "fill_costs",
+        "prices",
+        "raw_tx",
+        "sandwiches",
+        "swap_legs",
+        "tip_accounts",
+        "txs",
+        "watch_pools",
+        "watchlist",
+    ];
     let missing: Vec<&str> = expected.iter().copied().filter(|t| !tables.iter().any(|x| x == t)).collect();
     if missing.is_empty() {
         println!("all {} tables present", expected.len());
@@ -210,7 +229,7 @@ pub async fn check_clickhouse(cfg: &Config, ch: &clickhouse::Client) -> Result<(
 
 pub async fn check_coingecko(cfg: &Config, ch: Option<clickhouse::Client>) -> Result<()> {
     let cg = CoinGecko::new(cfg, ch, "check")?;
-    println!("plan base URL: {}", cg.plan_base());
+    println!("plan: {} ({})", cfg.coingecko_plan.name(), cg.plan_base());
     if cfg.coingecko_plan == filltax_core::config::CgPlan::Pro {
         let v = cg.key_info().await?;
         for k in [
@@ -225,8 +244,8 @@ pub async fn check_coingecko(cfg: &Config, ch: Option<clickhouse::Client>) -> Re
             }
         }
     } else {
-        cg.get("/ping", "/ping", &[]).await?;
-        println!("ping ok");
+        cg.ping().await?;
+        println!("ping ok (Demo keys can't call /key: see usage in CoinGecko's developer dashboard)");
     }
     let p = cg.onchain_token_prices(&[USDC.to_string()]).await?;
     match p.first() {

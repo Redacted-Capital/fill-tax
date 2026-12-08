@@ -1,8 +1,8 @@
 //! CoinGecko REST client. Every call goes through here, so every call is rate-limited,
 //! retried, checked against the monthly credit cap and recorded in `cg_calls`.
 //!
-//! Prices are polled over REST in batches (100 addresses per onchain call). We never use the
-//! WebSocket, which costs 0.1 credit per message.
+//! Prices are polled over REST in batches (100 addresses per onchain call on paid plans, 30 on
+//! Demo). We never use the WebSocket, which costs 0.1 credit per message.
 
 use crate::config::{CgPlan, Config};
 use crate::rows::{CgCallRow, now_ms};
@@ -22,8 +22,18 @@ pub struct CapReached {
     pub cap: u64,
 }
 
+/// The endpoint isn't available on the configured plan (CoinGecko error 10005, or a paid-only
+/// endpoint called with a Demo key).
+#[derive(Debug, thiserror::Error)]
+#[error("{what} needs a paid CoinGecko plan (Analyst or above); this key is on COINGECKO_PLAN={plan}")]
+pub struct PaidPlanOnly {
+    pub what: String,
+    pub plan: &'static str,
+}
+
 pub struct CoinGecko {
     http: reqwest::Client,
+    plan: CgPlan,
     base: &'static str,
     header: &'static str,
     key: String,
@@ -48,6 +58,7 @@ impl CoinGecko {
         let http = reqwest::Client::builder().user_agent("fill-tax").timeout(Duration::from_secs(30)).gzip(true).build()?;
         Ok(CoinGecko {
             http,
+            plan: cfg.coingecko_plan,
             base,
             header,
             key,
@@ -62,6 +73,18 @@ impl CoinGecko {
 
     pub fn plan_base(&self) -> &'static str {
         self.base
+    }
+
+    pub fn plan(&self) -> CgPlan {
+        self.plan
+    }
+
+    /// Fails with [`PaidPlanOnly`] on a Demo key, before spending a call.
+    pub fn require_paid(&self, what: &str) -> Result<()> {
+        if self.plan == CgPlan::Demo {
+            return Err(PaidPlanOnly { what: what.to_string(), plan: self.plan.name() }.into());
+        }
+        Ok(())
     }
 
     /// Credits used this calendar month (UTC), from `cg_calls`.
@@ -157,6 +180,9 @@ impl CoinGecko {
             let body = resp.bytes().await.map_err(|e| anyhow!("CoinGecko {label}: {}", e.without_url()))?;
             if !(200..300).contains(&status) {
                 let text = String::from_utf8_lossy(&body);
+                if is_plan_restricted(status, &text) {
+                    return Err(PaidPlanOnly { what: format!("CoinGecko {label}"), plan: self.plan.name() }.into());
+                }
                 let excerpt: String = text.chars().take(300).collect();
                 bail!("CoinGecko {label} returned HTTP {status}: {excerpt}");
             }
@@ -166,13 +192,21 @@ impl CoinGecko {
 
     /// The key's plan and usage as CoinGecko reports it (`/key`, paid plans only).
     pub async fn key_info(&self) -> Result<Value> {
+        self.require_paid("/key (API usage)")?;
         self.get("/key", "/key", &[]).await
     }
 
-    /// USD prices for up to 100 Solana token addresses from GeckoTerminal's onchain data.
-    /// Returns (address, price) for every address CoinGecko priced.
+    /// `/ping`: checks the key and base URL on any plan.
+    pub async fn ping(&self) -> Result<Value> {
+        self.get("/ping", "/ping", &[]).await
+    }
+
+    /// USD prices for Solana token addresses from GeckoTerminal's onchain data, at most
+    /// [`CgPlan::price_batch`] per call. Returns (address, price) for every address CoinGecko
+    /// priced.
     pub async fn onchain_token_prices(&self, addresses: &[String]) -> Result<Vec<(String, f64)>> {
-        anyhow::ensure!(addresses.len() <= 100, "at most 100 addresses per call");
+        let max = self.plan.price_batch();
+        anyhow::ensure!(addresses.len() <= max, "at most {max} addresses per call on this plan");
         if addresses.is_empty() {
             return Ok(vec![]);
         }
@@ -180,6 +214,19 @@ impl CoinGecko {
         let v = self.get("/onchain/simple/networks/solana/token_price", &path, &[]).await?;
         Ok(parse_token_prices(&v))
     }
+}
+
+/// CoinGecko's "not on your plan" answer: error code 10005 ("Plan Restricted"), or a 401/403
+/// whose message mentions the plan. The docs list the code and an `error_message` field but not
+/// the full envelope, so both a top-level and a `status.` placement are accepted.
+fn is_plan_restricted(status: u16, body: &str) -> bool {
+    if status < 400 || status == 429 {
+        return false;
+    }
+    let code = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.pointer("/status/error_code").or_else(|| v.pointer("/error_code")).and_then(Value::as_i64));
+    code == Some(10005) || (matches!(status, 401 | 403) && code.is_none() && body.to_ascii_lowercase().contains("plan"))
 }
 
 /// (address, USD price) pairs from an onchain simple token price response.
@@ -213,5 +260,15 @@ mod tests {
             "token_prices": {"tokenA": "2084.57379936447", "tokenB": null, "tokenC": "0"}}}});
         assert_eq!(parse_token_prices(&v), vec![("tokenA".to_string(), 2084.57379936447)]);
         assert!(parse_token_prices(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn plan_restriction_is_recognised() {
+        // constructed bodies with the documented error codes (10005 Plan Restricted, 10002
+        // Missing API Key); the docs don't show the whole envelope
+        assert!(is_plan_restricted(401, r#"{"status":{"error_code":10005,"error_message":"x"}}"#));
+        assert!(is_plan_restricted(403, r#"{"error_code":10005}"#));
+        assert!(!is_plan_restricted(429, r#"{"error_code":10005}"#));
+        assert!(!is_plan_restricted(401, r#"{"status":{"error_code":10002,"error_message":"Missing API Key"}}"#));
     }
 }

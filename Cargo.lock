@@ -610,6 +610,7 @@ dependencies = [
  "chrono",
  "clickhouse",
  "filltax-decode",
+ "flate2",
  "reqwest",
  "serde",
  "serde_json",

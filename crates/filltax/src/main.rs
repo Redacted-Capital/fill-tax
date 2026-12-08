@@ -66,15 +66,33 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Poll CoinGecko prices for the watchlist every minute.
+    /// Poll CoinGecko prices for the watchlist every POLL_INTERVAL_S (60 s paid, 1 h Demo).
     Poll {
         #[arg(long)]
         once: bool,
+        /// Also price this many of the most-swapped tokens in the last 2 h of captured swaps
+        /// (for runs without a watchlist, such as a Demo key).
+        #[arg(long, default_value_t = 0)]
+        captured: usize,
     },
     /// Share of watchlist swaps in recent blocks that the stream filter catches.
     Coverage {
         #[arg(long, default_value_t = 30)]
         blocks: u64,
+    },
+    /// Price captured fills against CoinGecko, split the cost four ways, find sandwiches.
+    Costs {
+        /// Start of the span, unix seconds (default: --minutes before now).
+        #[arg(long)]
+        from: Option<u32>,
+        /// Length of the span.
+        #[arg(long, default_value_t = 60)]
+        minutes: u32,
+    },
+    /// Compare our capture with CoinGecko's trade feed for the busiest pools (one call each).
+    Crosscheck {
+        #[arg(long, default_value_t = 20)]
+        pools: usize,
     },
     /// CoinGecko credits used this month.
     Credits {
@@ -84,6 +102,21 @@ enum Cmd {
     },
     /// Disk used per table and a projection to judging day.
     Storage,
+    /// Save whole blocks' swap transactions as test blocks (by slot, or recent ones with a sandwich).
+    FixtureBlock {
+        #[arg(long = "slot")]
+        slots: Vec<u64>,
+        /// Without --slot: how many recent blocks to look through.
+        #[arg(long, default_value_t = 50)]
+        scan: u64,
+        /// Stop after saving this many blocks.
+        #[arg(long, default_value_t = 3)]
+        keep: usize,
+        #[arg(long, default_value = "crates/filltax-core/tests/blocks")]
+        out_dir: PathBuf,
+        #[arg(long, env = "SOLANA_RPC_URL", default_value = "https://api.mainnet-beta.solana.com")]
+        rpc_url: String,
+    },
     /// Save real transactions from a public RPC as decoder test fixtures.
     Fixture {
         /// Transaction signatures to fetch.
@@ -123,6 +156,9 @@ async fn main() -> Result<()> {
     if let Cmd::Fixture { sigs, program, n, label, out_dir, rpc_url, scan, version, fills_only } = cli.cmd {
         return cmd::fixture::fetch(cmd::fixture::FetchArgs { rpc_url, sigs, program, n, label, out_dir, scan, version, fills_only }).await;
     }
+    if let Cmd::FixtureBlock { slots, scan, keep, out_dir, rpc_url } = cli.cmd {
+        return cmd::fixture::block(cmd::fixture::BlockArgs { rpc_url, slots, scan, keep, out_dir }).await;
+    }
     let cfg = Config::from_env()?;
     let db = ch::client(&cfg);
     match cli.cmd {
@@ -142,10 +178,12 @@ async fn main() -> Result<()> {
             let exchanges = exchanges.into_iter().filter(|e| !e.trim().is_empty()).collect();
             cmd::refresh::run(&cfg, db, cmd::refresh::Args { tokens, min_liquidity_usd, min_volume_usd, exchanges, dry_run }).await
         }
-        Cmd::Poll { once } => cmd::poll::run(&cfg, db, once).await,
+        Cmd::Poll { once, captured } => cmd::poll::run(&cfg, db, once, captured).await,
         Cmd::Coverage { blocks } => cmd::report::coverage(&cfg, &db, blocks).await,
+        Cmd::Costs { from, minutes } => cmd::costs::run(&cfg, db, cmd::costs::Args { from, minutes }).await,
+        Cmd::Crosscheck { pools } => cmd::crosscheck::run(&cfg, db, pools).await,
         Cmd::Credits { remote } => cmd::report::credits(&cfg, &db, remote).await,
         Cmd::Storage => cmd::report::storage(&cfg, &db).await,
-        Cmd::Fixture { .. } => unreachable!(),
+        Cmd::Fixture { .. } | Cmd::FixtureBlock { .. } => unreachable!(),
     }
 }

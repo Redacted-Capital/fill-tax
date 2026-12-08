@@ -250,6 +250,8 @@ async fn cex_tokens(cg: &CoinGecko, a: &Args, out: &mut BTreeMap<String, Token>)
 
 pub async fn run(cfg: &Config, ch: clickhouse::Client, a: Args) -> Result<()> {
     let cg = CoinGecko::new(cfg, Some(ch.clone()), "refresh")?;
+    // the pools and coins megafilters are paid-plan endpoints; fail before spending a call
+    cg.require_paid("`filltax refresh` (pools and coins megafilter)")?;
     let rpc = Rpc::new(&cfg.solana_rpc_url)?;
     let reg = Registry::get();
 

@@ -5,6 +5,7 @@
 //! all three, so live data, test fixtures and re-decoded history agree.
 
 pub mod compact;
+pub mod events;
 pub mod landing;
 pub mod legs;
 pub mod logs;
@@ -23,7 +24,7 @@ pub use summary::Summary;
 pub use view::TxView;
 
 /// Bumped whenever decoding output changes; stored with every row so re-decoded rows win.
-pub const DECODER_VERSION: u16 = 1;
+pub const DECODER_VERSION: u16 = 2;
 
 #[derive(Clone, Debug)]
 pub struct Decoded {
@@ -37,7 +38,8 @@ pub fn decode(view: &TxView) -> Decoded {
     let mut moves = movements::extract(view, &invs, &tokens);
     movements::infer_transfer_fees(&mut moves, &tokens);
     let rep = movements::replay(&moves, &tokens);
-    let legs = legs::detect(view, &invs, &moves, &rep, &tokens);
+    let mut legs = legs::detect(view, &invs, &moves, &rep, &tokens);
+    events::enrich(view, &invs, &mut legs);
     let summary = summary::summarize(view, &invs, &moves, &tokens, &legs);
     Decoded { legs, summary }
 }

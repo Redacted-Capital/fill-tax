@@ -4,7 +4,7 @@
 //! the first insert, so a mismatch fails loudly rather than writing garbage.
 
 use clickhouse::Row;
-use filltax_decode::{DECODER_VERSION, Decoded, PriceSource, Pubkey, TxView};
+use filltax_decode::{DECODER_VERSION, Decoded, Pubkey, TxView};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -118,6 +118,7 @@ pub struct LegRow {
     pub vault_in_before: Option<u64>,
     pub vault_out_before: Option<u64>,
     pub price_before: Option<f64>,
+    pub price_after: Option<f64>,
     pub price_source: String,
     pub implicit_sol: bool,
     pub arb_like: bool,
@@ -330,14 +331,159 @@ pub fn build(
             vault_in_before: l.vault_in_before,
             vault_out_before: l.vault_out_before,
             price_before: l.price_before,
-            price_source: match l.price_source {
-                PriceSource::None => "none",
-                PriceSource::VaultReserves => "vault_reserves",
-            }
-            .to_string(),
+            price_after: l.price_after,
+            price_source: l.price_source.as_str().to_string(),
             implicit_sol: l.implicit_sol,
             arb_like: s.arb_like,
         })
         .collect();
     Some(TxRows { tx, legs, raw })
+}
+
+#[derive(Row, Serialize, Deserialize, Clone, Debug)]
+pub struct FillCostRow {
+    pub block_time: u32,
+    pub slot: u64,
+    pub tx_index: u32,
+    pub signature: String,
+    pub cost_version: u16,
+    pub computed_at: u32,
+    pub trader: String,
+    pub role: String,
+    pub token: String,
+    pub side: String,
+    pub mint_given: String,
+    pub mint_received: String,
+    pub amount_given: f64,
+    pub amount_received: f64,
+    pub notional_usd: f64,
+    pub route: String,
+    pub dexes: Vec<String>,
+    pub pools: Vec<String>,
+    pub n_legs: u8,
+    pub unpriced_legs: u8,
+    pub sandwiched: bool,
+    pub total_bps: f64,
+    pub venue_gap_bps: f64,
+    pub fee_impact_bps: f64,
+    pub platform_fee_bps: f64,
+    pub sandwich_bps: f64,
+    pub unsplit_bps: f64,
+    pub residual_bps: f64,
+    pub landing_bps: Option<f64>,
+    pub priority_fee: u64,
+    pub tip_lamports: u64,
+    pub tip_service: String,
+    pub base_fee: u64,
+    pub price_age_s: u32,
+}
+
+impl FillCostRow {
+    pub fn from_cost(f: &crate::costs::FillCost, computed_at: u32) -> Self {
+        FillCostRow {
+            block_time: f.block_time,
+            slot: f.slot,
+            tx_index: f.tx_index,
+            signature: f.signature.clone(),
+            cost_version: crate::costs::COST_VERSION,
+            computed_at,
+            trader: f.trader.clone(),
+            role: f.role.as_str().to_string(),
+            token: f.token.clone(),
+            side: f.side.to_string(),
+            mint_given: f.mint_given.clone(),
+            mint_received: f.mint_received.clone(),
+            amount_given: f.amount_given,
+            amount_received: f.amount_received,
+            notional_usd: f.notional_usd,
+            route: f.route.clone(),
+            dexes: f.dexes.clone(),
+            pools: f.pools.clone(),
+            n_legs: f.n_legs,
+            unpriced_legs: f.unpriced_legs,
+            sandwiched: f.sandwiched,
+            total_bps: f.total_bps,
+            venue_gap_bps: f.venue_gap_bps,
+            fee_impact_bps: f.fee_impact_bps,
+            platform_fee_bps: f.platform_fee_bps,
+            sandwich_bps: f.sandwich_bps,
+            unsplit_bps: f.unsplit_bps,
+            residual_bps: f.residual_bps,
+            landing_bps: f.landing_bps,
+            priority_fee: f.priority_fee,
+            tip_lamports: f.tip_lamports,
+            tip_service: f.tip_service.clone(),
+            base_fee: f.base_fee,
+            price_age_s: f.price_age_s,
+        }
+    }
+}
+
+#[derive(Row, Serialize, Deserialize, Clone, Debug)]
+pub struct SandwichRow {
+    pub block_time: u32,
+    pub slot: u64,
+    pub pool: String,
+    pub dex: String,
+    pub attacker: String,
+    pub front_tx_index: u32,
+    pub front_signature: String,
+    pub back_tx_index: u32,
+    pub back_signature: String,
+    pub victim_tx_index: Vec<u32>,
+    pub victim_signatures: Vec<String>,
+    pub mint_in: String,
+    pub mint_out: String,
+    pub front_in: u64,
+    pub front_out: u64,
+    pub back_in: u64,
+    pub back_out: u64,
+    pub front_move_bps: Option<f64>,
+    pub victim_loss_usd: Option<f64>,
+    pub computed_at: u32,
+}
+
+impl SandwichRow {
+    pub fn from_sandwich(s: &crate::costs::Sandwich, computed_at: u32) -> Self {
+        SandwichRow {
+            block_time: s.block_time,
+            slot: s.slot,
+            pool: s.pool.clone(),
+            dex: s.dex.clone(),
+            attacker: s.attacker.clone(),
+            front_tx_index: s.front.0,
+            front_signature: s.front_signature.clone(),
+            back_tx_index: s.back.0,
+            back_signature: s.back_signature.clone(),
+            victim_tx_index: s.victims.iter().map(|v| v.0).collect(),
+            victim_signatures: s.victim_signatures.clone(),
+            mint_in: s.mint_in.clone(),
+            mint_out: s.mint_out.clone(),
+            front_in: s.front_in,
+            front_out: s.front_out,
+            back_in: s.back_in,
+            back_out: s.back_out,
+            front_move_bps: s.front_move.map(|m| (1.0 - 1.0 / m) * 1e4),
+            victim_loss_usd: s.victim_loss_usd,
+            computed_at,
+        }
+    }
+}
+
+#[derive(Row, Serialize, Deserialize, Clone, Debug)]
+pub struct CrossCheckRow {
+    /// Days since 1970-01-01 (ClickHouse `Date`).
+    pub day: u16,
+    pub pool: String,
+    pub dex: String,
+    pub window_start: u32,
+    pub window_end: u32,
+    pub cg_trades: u32,
+    pub cg_matched: u32,
+    pub our_legs: u32,
+    pub our_matched: u32,
+    pub amount_gap_bps_median: Option<f64>,
+    pub amount_gap_bps_p90: Option<f64>,
+    pub plan: String,
+    pub checked_at: u32,
 }

@@ -1,7 +1,9 @@
-//! `filltax poll`: CoinGecko prices for the watchlist every minute.
+//! `filltax poll`: CoinGecko prices for the watchlist every `POLL_INTERVAL_S` (60 s on a paid
+//! plan, hourly on a Demo key).
 //!
 //! - every watchlist mint plus the majors we price fills against (wSOL, USDC, USDT, ...):
-//!   `/onchain/simple/networks/solana/token_price/{addresses}`, 100 addresses per call;
+//!   `/onchain/simple/networks/solana/token_price/{addresses}`, 100 addresses per call (30 on
+//!   Demo);
 //! - the CEX-listed group also by coin id from `/simple/price` (CoinGecko's exchange-wide
 //!   price), so its venue gap can be measured against centralised markets.
 //!
@@ -29,7 +31,24 @@ async fn watch_mints(ch: &clickhouse::Client) -> Result<Vec<WatchMint>> {
         .await?)
 }
 
-pub async fn poll_once(cg: &CoinGecko, ch: &clickhouse::Client) -> Result<usize> {
+/// The `n` most-swapped mints in the last two hours of captured legs, majors left out.
+async fn captured_mints(ch: &clickhouse::Client, n: usize) -> Result<Vec<String>> {
+    if n == 0 {
+        return Ok(vec![]);
+    }
+    let majors: Vec<String> = MAJORS.iter().map(|m| m.to_string()).collect();
+    Ok(ch
+        .query(
+            "SELECT mint FROM (SELECT arrayJoin([mint_in, mint_out]) AS mint FROM swap_legs \
+             WHERE block_time > now() - INTERVAL 2 HOUR) WHERE mint NOT IN ? GROUP BY mint ORDER BY count() DESC LIMIT ?",
+        )
+        .bind(majors)
+        .bind(n as u64)
+        .fetch_all()
+        .await?)
+}
+
+pub async fn poll_once(cg: &CoinGecko, ch: &clickhouse::Client, captured: usize) -> Result<usize> {
     let watch = watch_mints(ch).await?;
     let ts = {
         let s = now_ms() / 1000;
@@ -37,12 +56,13 @@ pub async fn poll_once(cg: &CoinGecko, ch: &clickhouse::Client) -> Result<usize>
     };
     let mut mints: Vec<String> = MAJORS.iter().map(|m| m.to_string()).collect();
     mints.extend(watch.iter().map(|w| w.mint.clone()));
+    mints.extend(captured_mints(ch, captured).await?);
     mints.sort();
     mints.dedup();
     let cg_id_of: std::collections::HashMap<&str, &str> = watch.iter().map(|w| (w.mint.as_str(), w.cg_id.as_str())).collect();
 
     let mut rows = Vec::new();
-    for chunk in mints.chunks(100) {
+    for chunk in mints.chunks(cg.plan().price_batch()) {
         for (mint, price) in cg.onchain_token_prices(chunk).await? {
             rows.push(PriceRow {
                 ts,
@@ -71,13 +91,15 @@ pub async fn poll_once(cg: &CoinGecko, ch: &clickhouse::Client) -> Result<usize>
     Ok(rows.len())
 }
 
-pub async fn run(cfg: &Config, ch: clickhouse::Client, once: bool) -> Result<()> {
+/// `captured`: also price this many of the most-swapped tokens among captured legs (for runs
+/// without a watchlist, e.g. a Demo key).
+pub async fn run(cfg: &Config, ch: clickhouse::Client, once: bool, captured: usize) -> Result<()> {
     let cg = CoinGecko::new(cfg, Some(ch.clone()), "poll")?;
-    let mut tick = tokio::time::interval(Duration::from_secs(60));
+    let mut tick = tokio::time::interval(Duration::from_secs(cfg.poll_interval_s));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
-        match poll_once(&cg, &ch).await {
+        match poll_once(&cg, &ch, captured).await {
             Ok(n) => {
                 tracing::info!(prices = n, "polled");
                 if once {

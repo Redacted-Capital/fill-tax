@@ -15,6 +15,48 @@ pub enum CgPlan {
     Demo,
 }
 
+impl CgPlan {
+    pub fn name(self) -> &'static str {
+        match self {
+            CgPlan::Pro => "pro",
+            CgPlan::Demo => "demo",
+        }
+    }
+
+    /// Addresses per onchain simple token price call (Demo 30, Analyst and up 100).
+    pub fn price_batch(self) -> usize {
+        match self {
+            CgPlan::Pro => 100,
+            CgPlan::Demo => 30,
+        }
+    }
+
+    /// Default monthly cap: below the plan's allowance (Analyst 500,000; Demo 10,000).
+    fn default_credit_cap(self) -> u64 {
+        match self {
+            CgPlan::Pro => 450_000,
+            CgPlan::Demo => 9_000,
+        }
+    }
+
+    /// Default rate: below the plan's limit (Analyst 500 a minute; Demo 100).
+    fn default_calls_per_min(self) -> u32 {
+        match self {
+            CgPlan::Pro => 400,
+            CgPlan::Demo => 90,
+        }
+    }
+
+    /// Default seconds between price polls. A Demo key's 10,000 credits a month cover about
+    /// 300 calls a day, so a 400-token watchlist (14 calls a round) is polled hourly.
+    fn default_poll_interval_s(self) -> u64 {
+        match self {
+            CgPlan::Pro => 60,
+            CgPlan::Demo => 3600,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilterMode {
     /// Watchlist mints plus the pools whose swap instructions don't list the mint.
@@ -35,8 +77,10 @@ pub struct Config {
     pub coingecko_plan: CgPlan,
     /// The poller and refresh stop calling CoinGecko once this month's count reaches it.
     pub cg_monthly_credit_cap: u64,
-    /// Calls per minute we allow ourselves (the Analyst plan allows 500).
+    /// Calls per minute we allow ourselves (the Analyst plan allows 500, Demo 100).
     pub cg_calls_per_min: u32,
+    /// Seconds between price polls.
+    pub poll_interval_s: u64,
     pub raw_ttl_days: u32,
     /// Below this much free disk the collector stops storing raw blobs.
     pub raw_pause_free_gb: u64,
@@ -82,8 +126,9 @@ impl Config {
             grpc_x_token: var("GRPC_X_TOKEN"),
             coingecko_api_key: var("COINGECKO_API_KEY"),
             coingecko_plan,
-            cg_monthly_credit_cap: parsed("CG_MONTHLY_CREDIT_CAP", 450_000)?,
-            cg_calls_per_min: parsed("CG_CALLS_PER_MIN", 400)?,
+            cg_monthly_credit_cap: parsed("CG_MONTHLY_CREDIT_CAP", coingecko_plan.default_credit_cap())?,
+            cg_calls_per_min: parsed("CG_CALLS_PER_MIN", coingecko_plan.default_calls_per_min())?,
+            poll_interval_s: parsed("POLL_INTERVAL_S", coingecko_plan.default_poll_interval_s())?,
             raw_ttl_days: parsed("RAW_TTL_DAYS", 30)?,
             raw_pause_free_gb: parsed("RAW_PAUSE_FREE_GB", 150)?,
             halt_free_gb: parsed("HALT_FREE_GB", 50)?,
@@ -97,6 +142,9 @@ impl Config {
         if cfg.cg_calls_per_min == 0 {
             bail!("CG_CALLS_PER_MIN must be at least 1");
         }
+        if cfg.poll_interval_s < 10 {
+            bail!("POLL_INTERVAL_S must be at least 10");
+        }
         Ok(cfg)
     }
 
@@ -106,7 +154,9 @@ impl Config {
     }
 
     pub fn coingecko_key(&self) -> Result<&str> {
-        self.coingecko_api_key.as_deref().context("COINGECKO_API_KEY is not set in .env (the watchlist and prices need it)")
+        self.coingecko_api_key
+            .as_deref()
+            .context("COINGECKO_API_KEY is not set in .env (a free Demo key works for most commands: set COINGECKO_PLAN=demo)")
     }
 }
 
@@ -124,6 +174,7 @@ impl fmt::Debug for Config {
             .field("coingecko_plan", &self.coingecko_plan)
             .field("cg_monthly_credit_cap", &self.cg_monthly_credit_cap)
             .field("cg_calls_per_min", &self.cg_calls_per_min)
+            .field("poll_interval_s", &self.poll_interval_s)
             .field("raw_ttl_days", &self.raw_ttl_days)
             .field("raw_pause_free_gb", &self.raw_pause_free_gb)
             .field("halt_free_gb", &self.halt_free_gb)

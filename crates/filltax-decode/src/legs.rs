@@ -18,6 +18,12 @@ pub enum PriceSource {
     None,
     /// Constant-product pool: vault balances just before the swap.
     VaultReserves,
+    /// The pool's own swap event gives the state before the swap (Whirlpool sqrt price, CPMM
+    /// and AMM v4 reserves, DLMM start bin, Pump.fun virtual reserves).
+    Event,
+    /// Derived from the event's state after the swap and the swap's amounts (CLMM and its
+    /// forks; DAMM v2). Exact unless a CLMM swap crossed an initialised tick.
+    EventBacksolved,
 }
 
 impl PriceSource {
@@ -25,6 +31,8 @@ impl PriceSource {
         match self {
             Self::None => "none",
             Self::VaultReserves => "vault_reserves",
+            Self::Event => "event",
+            Self::EventBacksolved => "event_backsolved",
         }
     }
 }
@@ -60,9 +68,20 @@ pub struct Leg {
     pub vault_out_before: Option<u64>,
     /// Pool price before the swap, as units of `mint_out` per unit of `mint_in` (UI units).
     pub price_before: Option<f64>,
+    /// Pool price just after the swap, same units.
+    pub price_after: Option<f64>,
     pub price_source: PriceSource,
     /// The SOL side was read from a lamport change, not a transfer (Pump.fun sells).
     pub implicit_sol: bool,
+}
+
+/// The largest fee a constant-product pool we price from its vaults charges, with room to spare.
+const MAX_CP_FEE: f64 = 0.05;
+
+/// Whether a fill price (out per in) fits a constant-product swap between `before` and `after`.
+pub fn vault_ratio_fits(before: f64, after: f64, fill: f64, smaller_amount: u64) -> bool {
+    let tol = 1e-6 + 2.0 / smaller_amount.max(1) as f64;
+    fill <= before * (1.0 + tol) && fill >= after * (1.0 - MAX_CP_FEE - tol)
 }
 
 fn asset_mint(a: Asset, wsol: Pubkey) -> Pubkey {
@@ -292,18 +311,33 @@ pub fn detect(view: &TxView, invs: &[Invocation<'_>], moves: &[Movement], rep: &
                 },
             };
 
-            let price_source = match dex.map(|d| d.curve) {
+            let mut price_source = match dex.map(|d| d.curve) {
                 Some(Curve::ConstantProduct) if !implicit_sol => PriceSource::VaultReserves,
                 _ => PriceSource::None,
             };
-            let price_before = match (price_source, vault_in_before, vault_out_before) {
-                (PriceSource::VaultReserves, Some(vi), Some(vo)) if vi > 0 => {
-                    let vi = vi as f64 / 10f64.powi(i32::from(decimals_in));
-                    let vo = vo as f64 / 10f64.powi(i32::from(decimals_out));
-                    Some(vo / vi)
-                }
-                _ => None,
+            let ratio = |vi: u64, vo: u64| {
+                let vi = vi as f64 / 10f64.powi(i32::from(decimals_in));
+                let vo = vo as f64 / 10f64.powi(i32::from(decimals_out));
+                (vi > 0.0).then(|| vo / vi)
             };
+            let (price_before, price_after) = match (price_source, vault_in_before, vault_out_before) {
+                (PriceSource::VaultReserves, Some(vi), Some(vo)) => {
+                    let (b, a) = (ratio(vi, vo), ratio(vi + amount_in, vo.saturating_sub(amount_out + fee_out)));
+                    // On a constant-product curve the fill lies between the prices before and
+                    // after, less the fee. Where it doesn't, the vault balances aren't the
+                    // curve's reserves (some pools hold more than they trade on), so the
+                    // ratio would be a wrong price: leave it unknown.
+                    let fill = ratio(amount_in, amount_out + fee_out);
+                    match (b, a, fill) {
+                        (Some(b), Some(a), Some(f)) if vault_ratio_fits(b, a, f, amount_in.min(amount_out)) => (Some(b), Some(a)),
+                        _ => (None, None),
+                    }
+                }
+                _ => (None, None),
+            };
+            if price_before.is_none() {
+                price_source = PriceSource::None;
+            }
             let user = m_in
                 .from
                 .and_then(|a| tokens.get(&a).and_then(|t| t.owner))
@@ -333,6 +367,7 @@ pub fn detect(view: &TxView, invs: &[Invocation<'_>], moves: &[Movement], rep: &
                 vault_in_before,
                 vault_out_before,
                 price_before,
+                price_after,
                 price_source,
                 implicit_sol,
             });

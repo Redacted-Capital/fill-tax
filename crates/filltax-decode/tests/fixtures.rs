@@ -129,3 +129,39 @@ fn legs_are_consistent() {
         }
     }
 }
+
+/// Pool prices before and after each swap, from vault balances or the pool's own event:
+/// - every swap moves the pool's price against the trader (`after <= before`);
+/// - the fill price (out per in) is no better than the price before (fees and impact are
+///   costs), and no worse than the price after less the largest fee any of these pools charges.
+#[test]
+fn pool_prices_bracket_the_fill() {
+    let mut priced = HashMap::<&'static str, usize>::new();
+    for (name, fx) in fixtures() {
+        let view = from_rpc_json(&fx["rpc"], None, None, None).unwrap();
+        for leg in decode(&view).legs {
+            let (Some(before), Some(after)) = (leg.price_before, leg.price_after) else { continue };
+            *priced.entry(leg.dex).or_default() += 1;
+            let ui = |a: u64, d: u8| a as f64 / 10f64.powi(i32::from(d));
+            let fill = ui(leg.amount_out + leg.fee_out, leg.decimals_out) / ui(leg.amount_in, leg.decimals_in);
+            let cost_bps = (1.0 - fill / before) * 1e4;
+            let move_bps = (1.0 - after / before) * 1e4;
+            println!(
+                "{name:<36} {:<16} {:<17} before {before:<12.6e} after {after:<12.6e} fill {fill:<12.6e} cost {cost_bps:>8.2} bps, move {move_bps:>8.2} bps",
+                leg.dex,
+                leg.price_source.as_str()
+            );
+            assert!(after <= before * (1.0 + 1e-9), "{name} {}: price moved for the trader", leg.dex);
+            // rounding of small amounts aside, the fill can't beat the pre-trade price
+            let tol = 2.0 / (leg.amount_out.min(leg.amount_in).max(1) as f64);
+            assert!(fill <= before * (1.0 + 1e-6 + tol), "{name} {}: fill {fill} better than pool price {before}", leg.dex);
+            assert!(fill >= after * (1.0 - 0.1 - tol), "{name} {}: fill {fill} far below the price after {after}", leg.dex);
+        }
+    }
+    println!("{priced:?}");
+    for dex in
+        ["orca_whirlpool", "raydium_clmm", "meteora_dlmm", "meteora_damm_v2", "raydium_cpmm", "raydium_amm_v4", "pumpfun", "pumpswap"]
+    {
+        assert!(priced.contains_key(dex), "no {dex} leg was priced");
+    }
+}

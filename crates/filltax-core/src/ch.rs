@@ -8,7 +8,10 @@ use clickhouse::inserter::Inserter;
 use std::time::Duration;
 
 /// Schema files, compiled in so `migrate` works from any directory.
-pub const SCHEMA: &[(&str, &str)] = &[("001_collect.sql", include_str!("../../../schema/001_collect.sql"))];
+pub const SCHEMA: &[(&str, &str)] = &[
+    ("001_collect.sql", include_str!("../../../schema/001_collect.sql")),
+    ("002_costs.sql", include_str!("../../../schema/002_costs.sql")),
+];
 
 pub fn client(cfg: &Config) -> Client {
     Client::default()
@@ -183,6 +186,9 @@ mod tests {
         assert!(stmts.iter().all(|s| s.starts_with("CREATE TABLE IF NOT EXISTS")), "{stmts:#?}");
         assert!(stmts.iter().any(|s| s.contains("INTERVAL 30 DAY")));
         assert_eq!(stmts.len(), 10);
+        let two = statements(SCHEMA[1].1, 30);
+        assert!(two.iter().all(|s| s.starts_with("CREATE TABLE IF NOT EXISTS") || s.contains("ADD COLUMN IF NOT EXISTS")), "{two:#?}");
+        assert_eq!(two.len(), 4);
     }
 }
 

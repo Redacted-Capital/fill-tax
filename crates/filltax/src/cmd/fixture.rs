@@ -83,3 +83,66 @@ pub async fn fetch(a: FetchArgs) -> Result<()> {
     }
     Ok(())
 }
+
+pub struct BlockArgs {
+    pub rpc_url: String,
+    /// Blocks to save whatever they hold.
+    pub slots: Vec<u64>,
+    /// Otherwise scan this many recent blocks and save the ones with a sandwich.
+    pub scan: u64,
+    /// Stop after saving this many blocks.
+    pub keep: usize,
+    pub out_dir: PathBuf,
+}
+
+/// `filltax fixture-block`: saves the swap transactions of whole blocks (compact blobs,
+/// gzipped) as test blocks for sandwich detection and the cost split.
+pub async fn block(a: BlockArgs) -> Result<()> {
+    use filltax_core::costs::{TxIn, find_sandwiches};
+    let rpc = Rpc::new(&a.rpc_url)?;
+    let slots: Vec<u64> = if a.slots.is_empty() {
+        let tip = rpc.get_slot().await?.saturating_sub(40);
+        (tip.saturating_sub(a.scan)..tip).rev().collect()
+    } else {
+        a.slots.clone()
+    };
+    let explicit = !a.slots.is_empty();
+    std::fs::create_dir_all(&a.out_dir)?;
+    let mut saved = 0usize;
+    for slot in slots {
+        if saved >= a.keep {
+            break;
+        }
+        let block = match rpc.get_block(slot).await {
+            Ok(b) if b.is_object() => b,
+            _ => continue,
+        };
+        let block_time = block.get("blockTime").and_then(Value::as_i64).unwrap_or(0);
+        let txs = block.get("transactions").and_then(Value::as_array).cloned().unwrap_or_default();
+        let (mut blobs, mut ins) = (Vec::new(), Vec::new());
+        for (i, tx) in txs.iter().enumerate() {
+            if tx.pointer("/meta/err").is_some_and(|e| !e.is_null()) {
+                continue;
+            }
+            let Ok(view) = from_rpc_json(tx, Some(slot), Some(block_time), Some(i as u32)) else { continue };
+            let d = decode(&view);
+            let Some(rows) = filltax_core::rows::build(&view, &d, block_time.max(0) as u32, 0, &Default::default(), false) else {
+                continue;
+            };
+            ins.push(TxIn::from_rows(&rows.tx, &rows.legs));
+            blobs.push(filltax_decode::compact::encode(&view));
+        }
+        let sandwiches = find_sandwiches(&ins);
+        println!("slot {slot}: {} transactions, {} with swaps, {} sandwiches", txs.len(), blobs.len(), sandwiches.len());
+        for s in &sandwiches {
+            println!("    {} pool {} front {} back {} victims {:?}", s.dex, s.pool, s.front.0, s.back.0, s.victims);
+        }
+        if explicit || !sandwiches.is_empty() {
+            let path = a.out_dir.join(format!("{slot}.ftb.gz"));
+            filltax_core::blockfile::write(&path, &blobs)?;
+            println!("    -> {} ({} KB)", path.display(), std::fs::metadata(&path)?.len() / 1024);
+            saved += 1;
+        }
+    }
+    Ok(())
+}
