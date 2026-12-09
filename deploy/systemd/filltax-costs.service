@@ -13,7 +13,9 @@ Environment=RUST_LOG=info
 ExecStart=@REPO@/target/release/filltax costs --minutes 20
 TimeoutStartSec=9min
 Nice=10
-MemoryMax=512M
+MemoryMax=384M
+Slice=filltax.slice
+OOMScoreAdjust=1000
 CPUQuota=50%
 IOSchedulingClass=best-effort
 IOSchedulingPriority=6

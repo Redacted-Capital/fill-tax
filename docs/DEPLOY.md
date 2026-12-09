@@ -3,7 +3,9 @@
 This guide covers the collector, the price poller, the daily watchlist refresh, the cost and
 cross-check timers, and the read-only API that serves the web app. They run on one Linux host next to a ClickHouse server that listens on
 localhost only. It assumes a systemd-based Debian or Ubuntu host that may also run other
-services: every Fill Tax process has a memory and CPU cap, and ClickHouse does too.
+services, and puts them first: everything Fill Tax runs, ClickHouse included, shares one
+memory cap of 2.5 GB, never uses swap, and is the first thing the kernel kills if the host runs
+short of memory (see "Memory" below).
 
 Run each step on its own and check its output before going on.
 
@@ -11,11 +13,12 @@ Run each step on its own and check its output before going on.
 
 ```sh
 df -h / /var/lib /home          # room for data: about 3–10 GB a day of collection (see "Disk" below)
-free -g                         # ClickHouse is capped at 5 GB, Fill Tax services at ~1.5 GB
+free -g                         # "available" at least 3 GB: Fill Tax and its ClickHouse are capped at 2.5 GB in all
+stat -fc %T /sys/fs/cgroup      # cgroup2fs: the caps and the no-swap rule need cgroup v2
+command -v choom                # util-linux; the build runs under it so the kernel kills it first
 systemctl list-units --type=service | grep -i clickhouse   # an existing ClickHouse? stop and plan first
 sudo ss -ltnp | grep -E ':(8123|19000|8095)\b'             # must print nothing: ClickHouse's HTTP and native ports, the API's port
 rustc --version                 # 1.90 or newer (https://rustup.rs)
-node --version                  # 20 or newer builds the web app here; without it, build it elsewhere (step 8)
 ```
 
 If a ClickHouse server already runs on the host for something else, don't follow steps 2 and 3:
@@ -37,9 +40,11 @@ Edit `.env` yourself and set `CLICKHOUSE_PASSWORD`, `CLICKHOUSE_READER_PASSWORD`
 ## 2. Put the ClickHouse config in place first
 
 The package starts ClickHouse as soon as it is installed. With the config already in place, its
-first start uses our ports, listens on localhost only and runs under the caps:
+first start uses our ports, listens on localhost only and runs under the caps, inside
+`filltax.slice`:
 
 ```sh
+sudo install -m 0644 -t /etc/systemd/system deploy/systemd/filltax.slice
 sudo install -d -m 0755 /etc/clickhouse-server/config.d /etc/systemd/system/clickhouse-server.service.d
 sudo install -m 0644 -t /etc/clickhouse-server/config.d deploy/clickhouse/config.d/filltax.xml deploy/clickhouse/config.d/filltax-listen.xml
 sudo install -m 0644 -t /etc/systemd/system/clickhouse-server.service.d deploy/clickhouse/clickhouse-server.service.d/filltax-limits.conf
@@ -47,11 +52,13 @@ sudo install -m 0644 -t /etc/systemd/system/clickhouse-server.service.d deploy/c
 
 What each file does:
 
+- `filltax.slice`: the shared cap for everything Fill Tax runs (see "Memory" below).
 - `filltax.xml`: moves the native protocol port from 9000 to 19000 (Fill Tax only uses HTTP on
-  8123), caps server memory at 4 GiB, turns off the MySQL/Postgres/interserver ports, turns
-  off most system log tables, and keeps the query log for 3 days.
+  8123), caps server memory at 1 GiB with small caches, turns off the MySQL/Postgres/interserver
+  ports, turns off most system log tables, and keeps the query log for 3 days.
 - `filltax-listen.xml`: makes ClickHouse listen on 127.0.0.1 and ::1 only.
-- `filltax-limits.conf`: a systemd drop-in with `MemoryMax=5G` and `CPUQuota=200%`, at lower
+- `filltax-limits.conf`: a systemd drop-in that puts ClickHouse in `filltax.slice`, with
+  `MemoryHigh=1536M`, `MemoryMax=1792M`, `OOMScoreAdjust=1000` and `CPUQuota=200%`, at lower
   CPU and IO priority.
 
 ## 3. Install ClickHouse 26.8 LTS
@@ -85,17 +92,21 @@ Check that it listens on localhost only and that the caps are in place:
 
 ```sh
 sudo ss -ltnp | grep clickhouse          # only 127.0.0.1 and [::1], ports 8123 and 19000
-systemctl show clickhouse-server -p MemoryMax -p CPUQuotaPerSecUSec
+systemctl show clickhouse-server -p Slice -p MemoryMax -p OOMScoreAdjust -p CPUQuotaPerSecUSec
 clickhouse-client --port 19000 --password --query "SELECT version()"   # admin access; asks for the default user's password
 ```
 
 ## 4. Build with capped resources
 
 ```sh
-systemd-run --user --scope -p CPUQuota=200% -p MemoryMax=6G nice cargo build --release -j2
+systemd-run --user --scope -p MemoryMax=1536M -p MemorySwapMax=0 -p CPUQuota=200% choom -n 1000 -- nice cargo build --release -j1
 ```
 
-The cap keeps the build from starving other services on the host.
+One compiler at a time, capped, without swap and first in line for the kernel's OOM killer, so
+the build can't push the host's other services out of memory. If the cap is too small the
+build stops with a "signal: 9" error and nothing else is touched; run it again later, or
+build on another Linux machine of the same distribution and copy `target/release/filltax`
+over.
 
 ## 5. Create the tables and check the connections
 
@@ -122,13 +133,16 @@ sudo systemctl enable --now filltax-costs.timer filltax-crosscheck.timer
 
 | Unit | What | MemoryMax | CPUQuota |
 |---|---|---|---|
-| `filltax-collector` | Yellowstone gRPC to ClickHouse, `Restart=always` | 1G | 100% |
-| `filltax-poller` | CoinGecko prices every minute: the watchlist and the 100 most-swapped other tokens (about 6 credits a minute) | 256M | 25% |
+| `filltax.slice` | the shared cap for all of the below (MemoryHigh 2G, no swap) | 2560M | 300% |
+| `filltax-collector` | Yellowstone gRPC to ClickHouse, `Restart=always` | 512M | 100% |
+| `filltax-poller` | CoinGecko prices every minute: the watchlist and the 100 most-swapped other tokens (about 6 credits a minute) | 128M | 25% |
 | `filltax-refresh` + `.timer` | watchlist and pool list, daily at 03:10 UTC (about 380 credits) | 256M | 25% |
-| `filltax-costs` + `.timer` | fill costs and sandwiches, every 10 minutes (last 20 minutes each run) | 512M | 50% |
+| `filltax-costs` + `.timer` | fill costs and sandwiches, every 10 minutes (last 20 minutes each run) | 384M | 50% |
 | `filltax-crosscheck` + `.timer` | CoinGecko trade-feed check of 20 pools, daily at 04:20 UTC (20 credits) | 256M | 25% |
-| `filltax-api` | read-only API and the web app on 127.0.0.1:8095 (step 8); no CoinGecko calls | 256M | 50% |
-| `clickhouse-server` (drop-in) | database | 5G | 200% |
+| `filltax-api` | read-only API and the web app on 127.0.0.1:8095 (step 8); no CoinGecko calls | 192M | 50% |
+| `clickhouse-server` (drop-in) | database (MemoryHigh 1536M) | 1792M | 200% |
+
+Every unit sets `OOMScoreAdjust=1000`.
 
 ## 7. After an hour: set the raw retention
 
@@ -157,15 +171,40 @@ web app from `web/dist`. It listens on a loopback address only (`API_LISTEN`, de
 front of it. Responses are cached for a minute (`API_CACHE_S`) and at most four queries run at a
 time. It makes no CoinGecko calls, so visitors spend no credits.
 
+The web app is static files. Build them on another machine with Node 20+ and copy them over;
+on a host with memory to spare, `(cd web && npm ci --ignore-scripts && npm run build)` there
+works too.
+
 ```sh
-(cd web && npm ci --ignore-scripts && npm run build)    # writes web/dist
+(cd web && npm ci --ignore-scripts && npm run build) && scp -r web/dist <host>:<checkout>/web/   # on the build machine
 sudo systemctl enable --now filltax-api.service
 curl -s http://127.0.0.1:8095/api/health                # last block, price poll and cost run
 ```
 
-Without Node on the host, run `cd web && npm ci && npm run build` on another machine and copy
-`web/dist` into the checkout's `web/` folder. The HTTPS proxy then forwards the site's hostname
-to `http://127.0.0.1:8095`.
+The HTTPS proxy then forwards the site's hostname to `http://127.0.0.1:8095`.
+
+## Memory
+
+Fill Tax is built to run next to services that matter more. On the host this guide was written
+for, 3 GB of 30 GB was free, so:
+
+- **One cap for everything.** The services, the timers and the ClickHouse server all run in
+  `filltax.slice`: at most 2.5 GB in all (`MemoryMax=2560M`); above 2 GB (`MemoryHigh`) the
+  kernel slows them and drops their caches first. Each unit has its own smaller cap inside that.
+- **No swap.** `MemorySwapMax=0` on the slice, so Fill Tax never takes swap the host's other
+  services may need.
+- **First to go.** Every Fill Tax process, and ClickHouse (`oom_score` in `filltax.xml` and the
+  drop-in), has `OOMScoreAdjust=1000`. If the whole host runs out of memory, the kernel kills a
+  Fill Tax process, never a bigger one elsewhere. The services restart on their own.
+- **A small ClickHouse.** 1 GiB for the server, small caches, two threads and 400–600 MB per
+  query (users' profiles in `make-users.sh`); bigger group-bys and sorts spill to disk.
+
+To see what it uses:
+
+```sh
+systemctl status filltax.slice | grep -E 'Memory|Tasks'   # all of Fill Tax together
+systemd-cgtop -m -1 --depth=2 | grep -E 'filltax|Path'     # each unit
+```
 
 ## Disk
 
@@ -219,12 +258,13 @@ Ways to cut it further:
 
 ```sh
 git pull
-systemd-run --user --scope -p CPUQuota=200% -p MemoryMax=6G nice cargo build --release -j2
+systemd-run --user --scope -p MemoryMax=1536M -p MemorySwapMax=0 -p CPUQuota=200% choom -n 1000 -- nice cargo build --release -j1
 target/release/filltax migrate
-(cd web && npm ci --ignore-scripts && npm run build)
+deploy/systemd/install.sh                               # if a unit or the slice changed
 sudo systemctl restart filltax-collector filltax-poller filltax-api
 ```
 
-The costs and cross-check timers pick up the new binary on their next run. To recompute
+Rebuild the web app on the build machine and copy `web/dist` over as in step 8 when `web/`
+changed. The costs and cross-check timers pick up the new binary on their next run. To recompute
 costs after a cost-maths change, run `filltax costs --from <unix seconds> --minutes <span>`;
 newer rows replace older ones.

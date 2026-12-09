@@ -14,10 +14,10 @@ RUN_AS="${SUDO_USER:-$USER}"
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-for unit in "$REPO"/deploy/systemd/*.service "$REPO"/deploy/systemd/*.timer; do
+for unit in "$REPO"/deploy/systemd/*.slice "$REPO"/deploy/systemd/*.service "$REPO"/deploy/systemd/*.timer; do
     sed -e "s#@USER@#$RUN_AS#g" -e "s#@REPO@#$REPO#g" "$unit" > "$tmp/$(basename "$unit")"
 done
-sudo install -m 0644 -t /etc/systemd/system "$tmp"/*.service "$tmp"/*.timer
-sudo systemd-analyze verify /etc/systemd/system/filltax-*.service /etc/systemd/system/filltax-*.timer
+sudo install -m 0644 -t /etc/systemd/system "$tmp"/*.slice "$tmp"/*.service "$tmp"/*.timer
+sudo systemd-analyze verify /etc/systemd/system/filltax.slice /etc/systemd/system/filltax-*.service /etc/systemd/system/filltax-*.timer
 sudo systemctl daemon-reload
 echo "installed: $(cd "$tmp" && ls | tr '\n' ' ')(user $RUN_AS, repo $REPO)"

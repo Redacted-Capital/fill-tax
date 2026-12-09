@@ -1,0 +1,17 @@
+# One memory cap for everything Fill Tax runs on a shared host: its services, its timers and,
+# through a drop-in, its ClickHouse server. Install with deploy/systemd/install.sh.
+#
+# The host's other services come first: Fill Tax may never hold more than MemoryMax in all,
+# is slowed and its caches dropped above MemoryHigh, never uses swap, and every Fill Tax
+# process sets OOMScoreAdjust=1000 so that if the whole host runs short of memory the
+# kernel kills a Fill Tax process before anything else.
+[Unit]
+Description=Fill Tax (shared memory and CPU cap)
+Documentation=https://github.com/Redacted-Capital/fill-tax/blob/main/docs/DEPLOY.md
+Before=slices.target
+
+[Slice]
+MemoryHigh=2G
+MemoryMax=2560M
+MemorySwapMax=0
+CPUQuota=300%

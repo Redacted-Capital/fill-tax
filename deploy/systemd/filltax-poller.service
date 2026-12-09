@@ -15,7 +15,9 @@ Restart=always
 RestartSec=30
 # resource caps: this host also runs other services
 Nice=10
-MemoryMax=256M
+MemoryMax=128M
+Slice=filltax.slice
+OOMScoreAdjust=1000
 CPUQuota=25%
 IOSchedulingClass=best-effort
 IOSchedulingPriority=6

@@ -46,6 +46,8 @@ const SLIPPAGE_FLOOR_BPS: f64 = 10.0;
 /// Size bands tried around the asked size, narrowest first: [size / f, size * f].
 const BANDS: [f64; 3] = [2.0, 4.0, 10.0];
 const MAX_CACHE_ENTRIES: usize = 2000;
+/// The cache's memory budget: the API runs under a 192 MB cap on a shared host.
+const MAX_CACHE_BYTES: usize = 32 << 20;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(25);
 const NAMES_TTL: Duration = Duration::from_secs(600);
 
@@ -169,11 +171,17 @@ impl App {
     }
 
     fn store(&self, key: String, body: Bytes) {
+        if body.len() > MAX_CACHE_BYTES / 8 {
+            return;
+        }
         let mut m = self.cache.lock().unwrap();
-        if m.len() >= MAX_CACHE_ENTRIES {
+        let full = |m: &HashMap<String, (Instant, Bytes)>| {
+            m.len() >= MAX_CACHE_ENTRIES || m.values().map(|(_, b)| b.len()).sum::<usize>() + body.len() > MAX_CACHE_BYTES
+        };
+        if full(&m) {
             let ttl = self.cache_ttl;
             m.retain(|_, (t, _)| t.elapsed() < ttl);
-            if m.len() >= MAX_CACHE_ENTRIES {
+            if full(&m) {
                 m.clear();
             }
         }

@@ -3,7 +3,7 @@
   Install as /etc/clickhouse-server/config.d/filltax.xml (see docs/DEPLOY.md); docker compose
   mounts it too. Localhost-only listening is in filltax-listen.xml (server only).
   - native TCP on 19000 instead of 9000
-  - memory capped so it can't starve other services
+  - memory capped at 1 GiB, small caches, first to go if the host runs short
   - system log tables limited so they can't fill the disk
 -->
 <clickhouse>
@@ -15,9 +15,20 @@
     <postgresql_port remove="1"/>
     <interserver_http_port remove="1"/>
 
-    <!-- 4 GiB for the whole server; systemd MemoryMax (5G) is the hard backstop -->
-    <max_server_memory_usage>4294967296</max_server_memory_usage>
-    <mark_cache_size>536870912</mark_cache_size>
+    <!-- 1 GiB for the whole server (queries, merges, inserts and caches); the systemd drop-in
+         (MemoryMax 1792M, inside filltax.slice) is the hard backstop. The caches default to
+         several GiB each, so each one Fill Tax's queries use gets a small cap. -->
+    <max_server_memory_usage>1073741824</max_server_memory_usage>
+    <mark_cache_size>67108864</mark_cache_size>
+    <index_mark_cache_size>16777216</index_mark_cache_size>
+    <primary_index_cache_size>67108864</primary_index_cache_size>
+    <uncompressed_cache_size>0</uncompressed_cache_size>
+    <query_condition_cache_size>16777216</query_condition_cache_size>
+    <compiled_expression_cache_size>33554432</compiled_expression_cache_size>
+    <max_concurrent_queries>16</max_concurrent_queries>
+    <!-- if the host runs short of memory, the kernel kills ClickHouse before other services
+         (the systemd drop-in sets the same) -->
+    <oom_score>1000</oom_score>
     <!-- CPU is capped by the systemd drop-in (CPUQuota=200%). Don't lower background_pool_size:
          below the merge-tree defaults the server refuses to start. -->
 
