@@ -30,6 +30,20 @@ config. If something already listens on 8123 or 19000, pick free ports and chang
 
 ```sh
 git clone https://github.com/Redacted-Capital/fill-tax.git && cd fill-tax
+```
+
+While the repository is private, give the host a read-only deploy key for it (GitHub: the
+repository's Settings, Deploy keys, without write access) and clone over SSH with it:
+
+```sh
+ssh-keygen -t ed25519 -N '' -C 'fill-tax deploy key' -f ~/.ssh/filltax_deploy && cat ~/.ssh/filltax_deploy.pub
+GIT_SSH_COMMAND='ssh -i ~/.ssh/filltax_deploy -o IdentitiesOnly=yes' git clone git@github.com:Redacted-Capital/fill-tax.git && cd fill-tax
+git config core.sshCommand 'ssh -i ~/.ssh/filltax_deploy -o IdentitiesOnly=yes'    # so git pull uses it too
+```
+
+Then:
+
+```sh
 cp env.example .env && chmod 600 .env
 openssl rand -hex 24            # run twice: one password for the writer, one for the reader
 ```
@@ -99,11 +113,13 @@ clickhouse-client --port 19000 --password --query "SELECT version()"   # admin a
 ## 4. Build with capped resources
 
 ```sh
-systemd-run --user --scope -p MemoryMax=1536M -p MemorySwapMax=0 -p CPUQuota=200% choom -n 1000 -- nice cargo build --release -j1
+systemd-run --user --scope -q -p MemoryMax=1536M -p MemorySwapMax=0 -p CPUQuota=200% sh -c 'f=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.max; echo "build cap: $(cat $f)"; [ "$(cat $f)" = 1610612736 ] && exec choom -n 1000 -- nice cargo build --release -j1'
 ```
 
 One compiler at a time, capped, without swap and first in line for the kernel's OOM killer, so
-the build can't push the host's other services out of memory. If the cap is too small the
+the build can't push the host's other services out of memory. It first prints the cap it runs
+under and builds only if that is 1536 MiB (`build cap: 1610612736`): where the user manager
+can't set memory limits, it stops instead of building uncapped. If the cap is too small the
 build stops with a "signal: 9" error and nothing else is touched; run it again later, or
 build on another Linux machine of the same distribution and copy `target/release/filltax`
 over.
@@ -258,7 +274,7 @@ Ways to cut it further:
 
 ```sh
 git pull
-systemd-run --user --scope -p MemoryMax=1536M -p MemorySwapMax=0 -p CPUQuota=200% choom -n 1000 -- nice cargo build --release -j1
+systemd-run --user --scope -q -p MemoryMax=1536M -p MemorySwapMax=0 -p CPUQuota=200% sh -c 'f=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.max; echo "build cap: $(cat $f)"; [ "$(cat $f)" = 1610612736 ] && exec choom -n 1000 -- nice cargo build --release -j1'
 target/release/filltax migrate
 deploy/systemd/install.sh                               # if a unit or the slice changed
 sudo systemctl restart filltax-collector filltax-poller filltax-api
