@@ -88,6 +88,9 @@ pub struct Config {
     /// Below this much free disk the collector stops inserting anything.
     pub halt_free_gb: u64,
     pub filter_max_accounts: usize,
+    /// Most accounts in one transaction filter (the provider's `account_include` limit); a longer
+    /// list is split across several filters of one subscription.
+    pub filter_accounts_per_filter: usize,
     pub filter_mode: FilterMode,
     pub solana_rpc_url: String,
 }
@@ -154,6 +157,7 @@ impl Config {
             raw_pause_free_gb: parsed("RAW_PAUSE_FREE_GB", 150)?,
             halt_free_gb: parsed("HALT_FREE_GB", 50)?,
             filter_max_accounts: parsed("FILTER_MAX_ACCOUNTS", 1000)?,
+            filter_accounts_per_filter: parsed("FILTER_ACCOUNTS_PER_FILTER", 600)?,
             filter_mode,
             solana_rpc_url: var("SOLANA_RPC_URL").unwrap_or_else(|| "https://api.mainnet-beta.solana.com".into()),
         };
@@ -165,6 +169,9 @@ impl Config {
         }
         if cfg.poll_interval_s < 10 {
             bail!("POLL_INTERVAL_S must be at least 10");
+        }
+        if cfg.filter_accounts_per_filter == 0 {
+            bail!("FILTER_ACCOUNTS_PER_FILTER must be at least 1");
         }
         Ok(cfg)
     }
@@ -201,6 +208,7 @@ impl fmt::Debug for Config {
             .field("raw_pause_free_gb", &self.raw_pause_free_gb)
             .field("halt_free_gb", &self.halt_free_gb)
             .field("filter_max_accounts", &self.filter_max_accounts)
+            .field("filter_accounts_per_filter", &self.filter_accounts_per_filter)
             .field("filter_mode", &self.filter_mode)
             .field("solana_rpc_url", &host_only(&self.solana_rpc_url))
             .finish()

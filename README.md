@@ -47,7 +47,9 @@ Stablecoins and liquid staking tokens (CoinGecko's categories) are left out, and
 copycats: of tokens sharing a symbol, those not on CoinGecko go when one is, and otherwise all
 but the deepest pool's. On 8 Dec 2026 this gave 313 tokens (165 long tail, 14 tokenized stocks,
 134 CEX-listed) and 687 pools whose swaps don't name the mint, filling the 1,000-account
-stream filter.
+stream filter. Yellowstone providers cap the accounts in one transaction filter (600 on ours),
+so the list is split across several filters of the one subscription
+(`FILTER_ACCOUNTS_PER_FILTER`).
 
 ### How a fill's cost is split
 

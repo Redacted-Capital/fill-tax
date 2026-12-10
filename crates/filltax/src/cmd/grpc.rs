@@ -63,17 +63,22 @@ pub async fn load_accounts(cfg: &Config, ch: &clickhouse::Client, test: bool) ->
     Ok(Accounts::Watchlist(f))
 }
 
-pub fn request(accounts: &[String], from_slot: Option<u64>) -> SubscribeRequest {
+/// The subscription: the accounts split into transaction filters of at most `per_filter` each
+/// (providers cap `account_include` per filter). A transaction that matches several filters
+/// still arrives once.
+pub fn request(accounts: &[String], per_filter: usize, from_slot: Option<u64>) -> SubscribeRequest {
     let mut transactions = HashMap::new();
-    transactions.insert(
-        "filltax".to_string(),
-        SubscribeRequestFilterTransactions {
-            vote: Some(false),
-            failed: Some(false),
-            account_include: accounts.to_vec(),
-            ..Default::default()
-        },
-    );
+    for (i, chunk) in accounts.chunks(per_filter.max(1)).enumerate() {
+        transactions.insert(
+            if i == 0 { "filltax".to_string() } else { format!("filltax-{i}") },
+            SubscribeRequestFilterTransactions {
+                vote: Some(false),
+                failed: Some(false),
+                account_include: chunk.to_vec(),
+                ..Default::default()
+            },
+        );
+    }
     let mut blocks_meta = HashMap::new();
     blocks_meta.insert("filltax".to_string(), SubscribeRequestFilterBlocksMeta {});
     SubscribeRequest { transactions, blocks_meta, commitment: Some(CommitmentLevel::Confirmed as i32), from_slot, ..Default::default() }
@@ -108,8 +113,22 @@ fn is_rejection(code: Code) -> bool {
     )
 }
 
-fn rejection(n: usize, s: &tonic::Status) -> anyhow::Error {
-    anyhow::anyhow!("provider rejected filter of {n} accounts: {:?}: {}", s.code(), s.message())
+fn filters_for(n: usize, per_filter: usize) -> usize {
+    n.div_ceil(per_filter.max(1)).max(1)
+}
+
+fn rejection(n: usize, per_filter: usize, s: &tonic::Status) -> anyhow::Error {
+    let filters = filters_for(n, per_filter);
+    let hint = if s.message().contains("filters") {
+        format!(
+            " (the provider allows fewer transaction filters than the {filters} this needs: set FILTER_MAX_ACCOUNTS to the per-filter limit and run `filltax refresh`)"
+        )
+    } else if s.message().contains("Pubkeys") {
+        " (set FILTER_ACCOUNTS_PER_FILTER to the limit it names)".to_string()
+    } else {
+        String::new()
+    };
+    anyhow::anyhow!("provider rejected filter of {n} accounts in {filters} filters: {:?}: {}{hint}", s.code(), s.message())
 }
 
 fn status_of(e: &yellowstone_grpc_client::GeyserGrpcClientError) -> Option<&tonic::Status> {
@@ -125,8 +144,10 @@ pub async fn check(cfg: &Config, ch: &clickhouse::Client, test: bool) -> Result<
     let accounts = load_accounts(cfg, ch, test).await?;
     let list = accounts.list();
     let n = list.len();
+    let per = cfg.filter_accounts_per_filter;
     println!(
-        "filter: {n} accounts ({})",
+        "filter: {n} accounts in {} transaction filters ({})",
+        filters_for(n, per),
         match &accounts {
             Accounts::Watchlist(f) => format!("{} mints + {} pools", f.mints.len(), f.pools.len()),
             Accounts::Programs(_) => "DEX programs".into(),
@@ -139,8 +160,8 @@ pub async fn check(cfg: &Config, ch: &clickhouse::Client, test: bool) -> Result<
     let mut client = connect(cfg).await?;
     println!("connected");
     let t0 = Instant::now();
-    let (mut sink, mut stream) = client.subscribe_with_request(Some(request(&list, None))).await.map_err(|e| match status_of(&e) {
-        Some(s) if is_rejection(s.code()) => rejection(n, s),
+    let (mut sink, mut stream) = client.subscribe_with_request(Some(request(&list, per, None))).await.map_err(|e| match status_of(&e) {
+        Some(s) if is_rejection(s.code()) => rejection(n, per, s),
         _ => anyhow::Error::from(e).context("subscribe failed"),
     })?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
@@ -150,7 +171,7 @@ pub async fn check(cfg: &Config, ch: &clickhouse::Client, test: bool) -> Result<
             .map_err(|_| anyhow::anyhow!("no transaction update within 60 s (filter of {n} accounts)"))?;
         let update = match msg {
             None => bail!("the provider closed the stream before any transaction arrived"),
-            Some(Err(s)) if is_rejection(s.code()) => return Err(rejection(n, &s)),
+            Some(Err(s)) if is_rejection(s.code()) => return Err(rejection(n, per, &s)),
             Some(Err(s)) => bail!("stream error: {:?}: {}", s.code(), s.message()),
             Some(Ok(u)) => u,
         };
@@ -199,7 +220,8 @@ pub async fn collect(cfg: &Config, ch: clickhouse::Client, test: bool) -> Result
             bail!("filter has {n} accounts, more than FILTER_MAX_ACCOUNTS={}", cfg.filter_max_accounts);
         }
         p.filter_accounts = n;
-        tracing::info!(accounts = n, ?from_slot, "subscribing");
+        let per = cfg.filter_accounts_per_filter;
+        tracing::info!(accounts = n, filters = filters_for(n, per), ?from_slot, "subscribing");
         let mut client = match connect(cfg).await {
             Ok(c) => c,
             Err(e) => {
@@ -209,7 +231,7 @@ pub async fn collect(cfg: &Config, ch: clickhouse::Client, test: bool) -> Result
                 continue;
             }
         };
-        let sub = client.subscribe_with_request(Some(request(&list, from_slot))).await;
+        let sub = client.subscribe_with_request(Some(request(&list, per, from_slot))).await;
         let (mut sink, mut stream) = match sub {
             Ok(x) => x,
             Err(e) => {
@@ -220,7 +242,7 @@ pub async fn collect(cfg: &Config, ch: clickhouse::Client, test: bool) -> Result
                         continue;
                     }
                     if is_rejection(s.code()) {
-                        return Err(rejection(n, s));
+                        return Err(rejection(n, per, s));
                     }
                 }
                 tracing::warn!(error = %e, backoff, "subscribe failed");
@@ -245,7 +267,7 @@ pub async fn collect(cfg: &Config, ch: clickhouse::Client, test: bool) -> Result
                                     from_slot = None;
                                     break anyhow::anyhow!("retry without from_slot");
                                 }
-                                return Err(rejection(n, &s));
+                                return Err(rejection(n, per, &s));
                             }
                             break anyhow::anyhow!("stream error: {:?}: {}", s.code(), s.message());
                         }
@@ -299,7 +321,7 @@ pub async fn collect(cfg: &Config, ch: clickhouse::Client, test: bool) -> Result
                                 let n_new = f.accounts().len();
                                 if n_new > cfg.filter_max_accounts {
                                     tracing::error!(accounts = n_new, "new watchlist exceeds FILTER_MAX_ACCOUNTS; keeping the old filter");
-                                } else if let Err(e) = sink.send(request(&f.accounts(), None)).await {
+                                } else if let Err(e) = sink.send(request(&f.accounts(), per, None)).await {
                                     break anyhow::anyhow!("could not update filter: {e}");
                                 } else {
                                     tracing::info!(accounts = n_new, "filter updated on the open stream");
@@ -321,5 +343,30 @@ pub async fn collect(cfg: &Config, ch: clickhouse::Client, test: bool) -> Result
         }
         tokio::time::sleep(Duration::from_secs(backoff)).await;
         backoff = (backoff * 2).min(60);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_splits_accounts_across_filters() {
+        let accounts: Vec<String> = (0..1000).map(|i| format!("acct{i:04}")).collect();
+        let r = request(&accounts, 600, Some(7));
+        assert_eq!(r.transactions.len(), 2);
+        assert_eq!(r.transactions["filltax"].account_include.len(), 600);
+        assert_eq!(r.transactions["filltax-1"].account_include.len(), 400);
+        let mut all: Vec<String> = r.transactions.values().flat_map(|f| f.account_include.clone()).collect();
+        all.sort();
+        assert_eq!(all, accounts);
+        assert!(r.transactions.values().all(|f| f.vote == Some(false) && f.failed == Some(false)));
+        assert_eq!(r.from_slot, Some(7));
+        assert_eq!(filters_for(1000, 600), 2);
+
+        let small = request(&accounts[..2], 600, None);
+        assert_eq!(small.transactions.len(), 1);
+        assert_eq!(small.transactions["filltax"].account_include.len(), 2);
+        assert_eq!(filters_for(0, 600), 1);
     }
 }
