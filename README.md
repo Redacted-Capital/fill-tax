@@ -162,7 +162,7 @@ Filters, on every endpoint where they fit: `days` (1–30), `token`, `side`, `si
   `cg_calls`.
 - `crates/filltax`: the `filltax` command, and the API (`src/api`).
 - `web/`: the web app (Vue 3, Vite, Vuetify).
-- `schema/`: ClickHouse tables. `deploy/`: server config and systemd units. `docs/DEPLOY.md`:
+- `schema/`: ClickHouse tables. `deploy/`: ClickHouse config, systemd units and the nginx site. `docs/DEPLOY.md`:
   how to run it on a server.
 
 ## Run it locally

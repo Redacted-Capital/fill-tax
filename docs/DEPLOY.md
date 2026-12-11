@@ -199,6 +199,28 @@ curl -s http://127.0.0.1:8095/api/health                # last block, price poll
 
 The HTTPS proxy then forwards the site's hostname to `http://127.0.0.1:8095`.
 
+### HTTPS with nginx behind Cloudflare
+
+On a host where nginx already serves the domain over HTTPS (with a certificate for
+`*.<domain>`, such as a Cloudflare Origin certificate), the site is one more nginx file:
+
+```sh
+deploy/nginx/install.sh filltax.example.com     # writes sites-available/zz-filltax.conf, runs nginx -t
+sudo systemctl reload nginx                     # graceful: open connections finish
+curl -sk --resolve filltax.example.com:443:127.0.0.1 https://filltax.example.com/api/health
+```
+
+`install.sh` reuses the certificate nginx already has and refuses one that doesn't cover the
+hostname. It changes no other site. If `nginx -t` fails or reports a hostname clash, it puts
+everything back as it was. It never reloads nginx itself. The file is named `zz-filltax.conf` so
+it loads after the host's own sites: nginx makes the first server it loads on a port that port's
+default, and this one must never answer for hostnames it doesn't name. It passes only GET and
+HEAD, and limits each visitor (by Cloudflare's `CF-Connecting-IP`) to 10 API calls a second, with
+bursts of 40.
+
+Then add the hostname in Cloudflare's DNS as a proxied record pointing at the host, for example
+a CNAME to the domain the host already serves.
+
 ## Memory
 
 Fill Tax is built to run next to services that matter more. On the host this guide was written
