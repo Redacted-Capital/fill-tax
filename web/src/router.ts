@@ -16,6 +16,19 @@ const router = createRouter({
   scrollBehavior: () => ({ top: 0 }),
 })
 
+// A tab opened before a deploy asks for page code from the build before; if that fails to load,
+// load the page again, once a minute at most, so it comes up on the new build instead of blank.
+function reloadOnce(path: string) {
+  const key = 'filltax-reloaded-at'
+  if (Date.now() - Number(sessionStorage.getItem(key) ?? 0) < 60_000) return
+  sessionStorage.setItem(key, String(Date.now()))
+  window.location.assign(path)
+}
+router.onError((err, to) => {
+  const msg = String((err as Error)?.message)
+  if (/dynamically imported module|module script|Importing a module|Unable to preload/i.test(msg)) reloadOnce(to.fullPath)
+})
+
 router.afterEach((to) => {
   document.title = to.meta.title ? `${to.meta.title} · Fill Tax` : 'Fill Tax'
 })

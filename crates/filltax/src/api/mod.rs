@@ -105,9 +105,8 @@ pub async fn run(cfg: &Config, args: Args) -> Result<()> {
     let header = |name: &'static str, value: &'static str| {
         SetResponseHeaderLayer::if_not_present(HeaderName::from_static(name), HeaderValue::from_static(value))
     };
-    let router = Router::new()
+    let router = web_routes(&args.web_dir)
         .nest("/api", api)
-        .fallback_service(ServeDir::new(&args.web_dir).fallback(ServeFile::new(&index)))
         .layer(header("x-content-type-options", "nosniff"))
         .layer(header("referrer-policy", "strict-origin-when-cross-origin"))
         .layer(header("x-frame-options", "DENY"))
@@ -124,6 +123,34 @@ pub async fn run(cfg: &Config, args: Args) -> Result<()> {
         })
         .await?;
     Ok(())
+}
+
+/// The web app's files: built files under `/assets` (a missing one is a plain 404, never the
+/// page), and `index.html` for every other path, since the app does its own routing.
+fn web_routes(web_dir: &std::path::Path) -> Router {
+    let index = web_dir.join("index.html");
+    Router::new()
+        .nest_service("/assets", ServeDir::new(web_dir.join("assets")))
+        .fallback_service(ServeDir::new(web_dir).fallback(ServeFile::new(index)))
+        .layer(axum::middleware::from_fn(web_cache))
+}
+
+/// Cache rules for the web app's files, which Cloudflare and browsers follow. Built files under
+/// `/assets` have a content hash in their name and never change, so they may be kept a year. The
+/// page itself is checked again on every load, so a deploy reaches visitors at once. A miss is
+/// never kept: Cloudflare otherwise holds a 404 at its edge and has browsers keep it for hours,
+/// which leaves the page without its icons or code long after the file is back.
+async fn web_cache(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let assets = req.uri().path().starts_with("/assets/");
+    let mut res = next.run(req).await;
+    let ok = res.status().is_success() || res.status() == StatusCode::NOT_MODIFIED;
+    let rule = match (ok, assets) {
+        (false, _) => "no-store",
+        (true, true) => "public, max-age=31536000, immutable",
+        (true, false) => "no-cache",
+    };
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(rule));
+    res
 }
 
 struct App {
@@ -974,6 +1001,30 @@ async fn crosscheck(State(app): Shared, uri: Uri, Query(q): Query<DaysQuery>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn web_files_cache_rules() {
+        use tower::ServiceExt;
+        let dir = std::env::temp_dir().join(format!("filltax-web-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(dir.join("index.html"), "<!doctype html>page").unwrap();
+        std::fs::write(dir.join("assets/app-abc.js"), "js").unwrap();
+        let app = web_routes(&dir);
+        let call = |path: &'static str| {
+            let app = app.clone();
+            async move {
+                let res = app.oneshot(axum::http::Request::get(path).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+                let cc = res.headers().get(header::CACHE_CONTROL).map(|v| v.to_str().unwrap().to_string());
+                (res.status(), cc)
+            }
+        };
+        assert_eq!(call("/assets/app-abc.js").await, (StatusCode::OK, Some("public, max-age=31536000, immutable".into())));
+        // a chunk from an earlier build: a plain 404, never the page, and never kept
+        assert_eq!(call("/assets/app-old.js").await, (StatusCode::NOT_FOUND, Some("no-store".into())));
+        assert_eq!(call("/").await, (StatusCode::OK, Some("no-cache".into())));
+        assert_eq!(call("/routes").await, (StatusCode::OK, Some("no-cache".into())));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn agg(key: &str, fills: u64, p50: f64) -> Agg {
         Agg {

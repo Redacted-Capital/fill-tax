@@ -12,6 +12,11 @@ export default defineConfig({
       '/api': { target: process.env.FILLTAX_API ?? 'http://127.0.0.1:8095', changeOrigin: true },
     },
   },
+  build: {
+    // keep the previous build's files: a tab opened before a deploy still finds its page code, and
+    // there is never a moment mid-build when the site has no files at all
+    emptyOutDir: false,
+  },
   resolve: {
     alias: {
       '@': path.resolve(__dirname, 'src'),

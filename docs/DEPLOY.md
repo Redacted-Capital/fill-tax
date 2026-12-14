@@ -321,7 +321,9 @@ when its part of the repo didn't change: `git pull` lists the files.
    ```
 
    The API serves `web/dist` from disk, so the new pages are live as soon as this finishes, and
-   no restart is needed for them.
+   no restart is needed for them. A build keeps the previous builds' files in `web/dist/assets`,
+   so pages opened before it keep working; they're small, but `rm -rf web/dist` before a build
+   clears them if they ever pile up.
 
 6. Restart only the services whose code changed:
    - the API (`crates/filltax/src/api/`) or the outlier rule in `filltax-core/src/costs.rs`:
