@@ -47,7 +47,7 @@ const stale = computed(() => lag.value === null || lag.value > 45 * 60)
       <v-spacer />
       <v-tooltip v-if="health" location="bottom">
         <template #activator="{ props }">
-          <v-chip v-bind="props" size="small" variant="tonal" :color="stale ? 'warning' : undefined" class="mr-3" :prepend-icon="stale ? 'mdi-alert-outline' : 'mdi-check-circle-outline'">
+          <v-chip v-bind="props" size="small" variant="tonal" :color="stale ? 'warning' : undefined" class="mr-3 d-none d-sm-flex" :prepend-icon="stale ? 'mdi-alert-outline' : 'mdi-check-circle-outline'">
             fills to {{ utc(health.freshness.last_fill) }}
           </v-chip>
         </template>
@@ -87,6 +87,8 @@ const stale = computed(() => lag.value === null || lag.value > 45 * 60)
   font-size: 1.125rem;
   color: #fff;
   text-decoration: none;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .logo {
   display: inline-flex;
