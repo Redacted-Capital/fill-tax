@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import type { Agg, BreakdownResp, FillFilter, Group, TokenPage } from '@/api'
+import type { BreakdownResp, FillFilter, Group, TokenPage } from '@/api'
 import { fillsLink, get } from '@/api'
 import { MIN_GROUP, bps, count, group, pct, plural, price, route as routeName, usd, utc, ago, solscan } from '@/format'
 import SignedBars, { type BarRow } from '@/components/SignedBars.vue'
+import { splitRows } from '@/split'
 import StatTile from '@/components/StatTile.vue'
 import FillsTable from '@/components/FillsTable.vue'
 import Attribution from '@/components/Attribution.vue'
@@ -44,17 +45,6 @@ watch(
 const info = computed(() => page.value?.token.info)
 const all = computed(() => page.value?.all ?? null)
 
-function split(a: Agg): BarRow[] {
-  return [
-    { label: 'Venue gap', sub: "pool's price before the trade vs CoinGecko's", value: a.avg_venue_gap },
-    { label: 'Fee + price impact', sub: `incl. platform and bot fees, ${bps(a.avg_platform_fee)}`, value: a.avg_fee_impact },
-    { label: 'Sandwich loss', value: a.avg_sandwich },
-    { label: 'Unsplit', sub: `${count(a.unsplit_fills)} fills through pools we can't price`, value: a.avg_unsplit },
-    { label: 'Residual', value: a.avg_residual },
-    { label: 'Landing', sub: 'priority fee + tip', value: a.avg_landing },
-    { label: 'All-in, average', value: a.avg_all_in, emphasis: true },
-  ]
-}
 
 function rows(groups: Group[] | undefined, label: (g: Group) => string, key: keyof FillFilter): BarRow[] {
   return (groups ?? []).map((g) => {
@@ -130,8 +120,11 @@ function rows(groups: Group[] | undefined, label: (g: Group) => string, key: key
         <v-col cols="12" md="6">
           <v-card class="pa-5" height="100%">
             <div class="card-title"><h2>Where the cost goes</h2></div>
-            <p class="card-sub">Average per fill; the parts add up to the average all-in cost.</p>
-            <SignedBars :rows="split(all)" title="Average cost split" />
+            <p class="card-sub">
+              Each row is an average per fill, so the rows add up to the average all-in cost. Hover or tap
+              <v-icon icon="mdi-information-outline" size="14" /> for what each row means.
+            </p>
+            <SignedBars :rows="splitRows(all, all.all_in_q[0])" title="Average cost split" />
           </v-card>
         </v-col>
         <v-col cols="12" md="6">

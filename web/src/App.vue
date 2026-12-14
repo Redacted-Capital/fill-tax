@@ -8,6 +8,7 @@ import Attribution from './components/Attribution.vue'
 const nav = [
   { to: '/', title: 'Check', icon: 'mdi-magnify' },
   { to: '/index', title: 'Index', icon: 'mdi-chart-bar' },
+  { to: '/routes', title: 'Routes', icon: 'mdi-call-split' },
   { to: '/fills', title: 'Fills', icon: 'mdi-format-list-bulleted' },
   { to: '/sandwiches', title: 'Sandwiches', icon: 'mdi-layers-triple-outline' },
   { to: '/trust', title: 'Cross-check', icon: 'mdi-check-decagram-outline' },

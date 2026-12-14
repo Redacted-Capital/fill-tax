@@ -137,14 +137,14 @@ const tokenHeaders = [
           </v-col>
           <v-col cols="12" md="6">
             <v-card class="pa-5" height="100%">
-              <div class="card-title"><h2>By route</h2></div>
+              <div class="card-title"><h2>By route</h2><RouterLink to="/routes" class="small">Compare size by size →</RouterLink></div>
               <p class="card-sub">Sent straight to a DEX, through an aggregator, or through another program (bots, routers).</p>
               <SignedBars :rows="rows(by.route, (g) => routeName(g.key), 'route')" title="Median all-in cost by route" label-width="38%" />
             </v-card>
           </v-col>
           <v-col cols="12" md="6">
             <v-card class="pa-5" height="100%">
-              <div class="card-title"><h2>By DEX</h2></div>
+              <div class="card-title"><h2>By DEX</h2><RouterLink :to="{ path: '/routes', query: { by: 'dex' } }" class="small">Compare size by size →</RouterLink></div>
               <p class="card-sub">Fills whose legs all ran on one DEX; the rest are "several DEXes". Busiest 12.</p>
               <SignedBars :rows="rows(by.dex, (g) => dex(g.key), 'dex')" title="Median all-in cost by DEX" label-width="38%" />
             </v-card>

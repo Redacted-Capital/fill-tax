@@ -14,6 +14,8 @@ export interface BarRow {
   to?: RouteLocationRaw
   emphasis?: boolean
   tip?: string
+  /** what the row means, behind an (i) next to its label */
+  info?: string
   /** shown in place of a missing value */
   empty?: string
 }
@@ -45,6 +47,11 @@ const hasNegative = computed(() => props.rows.some((r) => r.value !== null && r.
       <div class="sb-label" role="rowheader">
         <RouterLink v-if="r.to" :to="r.to">{{ r.label }}</RouterLink>
         <span v-else>{{ r.label }}</span>
+        <v-tooltip v-if="r.info" location="top" max-width="340" open-on-click :text="r.info">
+          <template #activator="{ props: act }">
+            <v-icon v-bind="act" icon="mdi-information-outline" size="15" class="sb-info" tabindex="0" role="button" :aria-label="`What ${r.label} means`" />
+          </template>
+        </v-tooltip>
         <div v-if="r.sub" class="sb-sub">{{ r.sub }}</div>
       </div>
       <div class="sb-track" role="cell">
@@ -81,6 +88,16 @@ const hasNegative = computed(() => props.rows.some((r) => r.value !== null && r.
   font-size: 0.875rem;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+.sb-info {
+  margin-left: 5px;
+  vertical-align: -2px;
+  color: var(--text-secondary);
+  cursor: help;
+}
+.sb-info:hover,
+.sb-info:focus-visible {
+  color: var(--text-primary);
 }
 .sb-sub {
   font-size: 0.75rem;

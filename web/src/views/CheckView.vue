@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import type { Agg, Check, FillFilter, Summary, TokensResp } from '@/api'
+import type { Check, FillFilter, Summary, TokensResp } from '@/api'
 import { fillsLink, get } from '@/api'
 import { bps, count, dex, group, pct, route as routeName, usd } from '@/format'
-import SignedBars, { type BarRow } from '@/components/SignedBars.vue'
+import SignedBars from '@/components/SignedBars.vue'
+import { splitRows } from '@/split'
 import Attribution from '@/components/Attribution.vue'
 import CheckForm, { type Pick } from '@/components/CheckForm.vue'
 import StatTile from '@/components/StatTile.vue'
@@ -58,6 +59,7 @@ const all = computed(() => summary.value?.all ?? null)
 
 const explore = [
   { to: '/index', icon: 'mdi-chart-bar', title: 'Cost index', text: 'Which tokens, sizes, routes, DEXes and hours cost the most.' },
+  { to: '/routes', icon: 'mdi-call-split', title: 'Routes and DEXes', text: 'Every token at once: direct vs Jupiter, DFlow and bots, or DEX by DEX, size by size.' },
   { to: '/fills', icon: 'mdi-format-list-bulleted', title: 'Fills', text: 'Every costed swap with its cost split, filterable, each linked to its transaction.' },
   { to: '/sandwiches', icon: 'mdi-layers-triple-outline', title: 'Sandwiches', text: 'Front-runs caught on watchlist pools, the bots behind them and what victims lost.' },
   { to: '/trust', icon: 'mdi-check-decagram-outline', title: 'Cross-check', text: "Our swaps matched trade by trade against CoinGecko's own trade feed." },
@@ -116,17 +118,6 @@ const sizeNote = computed(() => {
   return ''
 })
 
-function split(a: Agg): BarRow[] {
-  return [
-    { label: 'Venue gap', sub: "pool's price before the trade vs CoinGecko's", value: a.avg_venue_gap },
-    { label: 'Fee + price impact', sub: `incl. platform and bot fees, ${bps(a.avg_platform_fee)}`, value: a.avg_fee_impact },
-    { label: 'Sandwich loss', value: a.avg_sandwich },
-    { label: 'Unsplit', sub: `${count(a.unsplit_fills)} fills through pools we can't price`, value: a.avg_unsplit },
-    { label: 'Residual', sub: "what the legs don't explain", value: a.avg_residual },
-    { label: 'Landing', sub: 'priority fee + tip', value: a.avg_landing },
-    { label: 'All-in, average', value: a.avg_all_in, emphasis: true },
-  ]
-}
 
 const routeRows = computed(() => result.value?.routes ?? [])
 const venueRows = computed(() => result.value?.venues ?? [])
@@ -199,7 +190,7 @@ const venueRows = computed(() => result.value?.venues ?? [])
       <section class="mb-4">
         <div class="section-head"><h2>Dig deeper</h2></div>
         <v-row dense>
-          <v-col v-for="e in explore" :key="e.to" cols="12" sm="6" md>
+          <v-col v-for="e in explore" :key="e.to" cols="12" sm="6" md="4">
             <v-card :to="e.to" class="pa-4 explore" height="100%">
               <div class="explore-title"><v-icon :icon="e.icon" size="20" /> {{ e.title }}</div>
               <p class="small muted mb-0 mt-1">{{ e.text }}</p>
@@ -241,6 +232,7 @@ const venueRows = computed(() => result.value?.venues ?? [])
               <div class="muted small">Expected all-in cost (median of similar fills)</div>
               <div class="hero">{{ bps(s.all_in_q[0]) }}</div>
               <div class="hero-sub">≈ {{ usd(usdCost(s.all_in_q[0])) }} on {{ usd(result.usd) }}</div>
+              <div class="small muted mt-1">Average of the same fills: {{ bps(s.avg_all_in) }}, split under "Where it goes".</div>
               <p class="mt-3 mb-2">
                 Half of similar fills cost less than this. One in four cost more than
                 <span class="nw">{{ bps(s.all_in_q[1]) }} ({{ usd(usdCost(s.all_in_q[1])) }})</span>, one in ten more than
@@ -269,10 +261,12 @@ const venueRows = computed(() => result.value?.venues ?? [])
             <v-card class="pa-5" height="100%">
               <div class="card-title"><h2>Where it goes</h2></div>
               <p class="card-sub">
-                Average per fill, so the parts add up to the average all-in cost. The headline uses the median, which an occasional
-                expensive fill doesn't move.
+                Each row is an average over the same fills, so the rows add up to their average all-in cost
+                ({{ bps(s.avg_all_in) }}). The headline is their median ({{ bps(s.all_in_q[0]) }}): averages add up and medians
+                don't, and a few very cheap or very expensive fills pull the average away from the median. Hover or tap
+                <v-icon icon="mdi-information-outline" size="14" /> for what each row means.
               </p>
-              <SignedBars :rows="split(s)" title="Average cost split of similar fills" />
+              <SignedBars :rows="splitRows(s, s.all_in_q[0])" title="Average cost split of similar fills" />
             </v-card>
           </v-col>
 

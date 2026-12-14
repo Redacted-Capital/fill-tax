@@ -123,6 +123,7 @@ const ROUTE_NAMES: Record<string, string> = {
   direct: 'Direct to the DEX',
   jupiter_v6: 'Jupiter',
   dflow: 'DFlow',
+  raydium_router: 'Raydium router',
   other: 'Other program (bot, router)',
 }
 

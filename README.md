@@ -120,12 +120,15 @@ the pools we checked).
     and a bad one.
 - **Cost index** (`/index`): median all-in cost by size, route, DEX and hour of the day; the
   worst-priced tokens; every token's figures.
+- **Routes and DEXes** (`/routes`): every token at once, by how fills were sent (straight to a
+  DEX, Jupiter, DFlow, other programs) or by DEX, as median all-in cost within each size, with
+  the cheapest marked, plus each one's averages over every size.
 - **Token pages**, **fills** (filterable, each with its legs and a Solscan link),
   **sandwiches**, **cross-check** (`/trust`: how our capture and CoinGecko's trade feed
   agree), and **method**.
 
 Headlines are medians; the split shows averages, since the averages of the parts add up to the
-average total. Groups with fewer than 5 fills show no median. CoinGecko figures carry
+average total (the page shows both, and an (i) on each part says what it means). Groups with fewer than 5 fills show no median. CoinGecko figures carry
 CoinGecko's or GeckoTerminal's attribution; the costs are labelled as computed by Fill Tax.
 
 ### The API
