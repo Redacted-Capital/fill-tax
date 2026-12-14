@@ -294,15 +294,51 @@ Ways to cut it further:
 
 ## Updating
 
-```sh
-git pull
-systemd-run --user --scope -q -p MemoryMax=1536M -p MemorySwapMax=0 -p CPUQuota=200% sh -c 'f=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.max; echo "build cap: $(cat $f)"; [ "$(cat $f)" = 1610612736 ] && exec choom -n 1000 -- nice cargo build --release -j1'
-target/release/filltax migrate
-deploy/systemd/install.sh                               # if a unit or the slice changed
-sudo systemctl restart filltax-collector filltax-poller filltax-api
-```
+Run these one at a time from the checkout, checking each output before the next. Skip a step
+when its part of the repo didn't change: `git pull` lists the files.
 
-Rebuild the web app on the build machine and copy `web/dist` over as in step 8 when `web/`
-changed. The costs and cross-check timers pick up the new binary on their next run. To recompute
-costs after a cost-maths change, run `filltax costs --from <unix seconds> --minutes <span>`;
-newer rows replace older ones.
+1. Get the code. The last line names the commit you're now on:
+
+   ```sh
+   cd ~/repos/fill-tax && git pull && git log --oneline -1
+   ```
+
+2. When `crates/` or `Cargo.*` changed, build under the cap (about 2 to 3 minutes). It first
+   prints `build cap: 1610612736` and ends with `Finished`. Running services keep the binary they
+   started with until they're restarted:
+
+   ```sh
+   cd ~/repos/fill-tax && systemd-run --user --scope -q -p MemoryMax=1536M -p MemorySwapMax=0 -p CPUQuota=200% sh -c 'f=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.max; echo "build cap: $(cat $f)"; [ "$(cat $f)" = 1610612736 ] && exec choom -n 1000 -- nice cargo build --release -j1'
+   ```
+
+3. When `schema/` changed: `target/release/filltax migrate`.
+4. When `deploy/systemd/` changed: `deploy/systemd/install.sh`.
+5. When `web/` changed, build the web app. It ends with `✓ built in …s`. Run
+   `npm ci --ignore-scripts` first if `web/package*.json` changed:
+
+   ```sh
+   cd ~/repos/fill-tax/web && nice npm run build 2>&1 | tail -3
+   ```
+
+   The API serves `web/dist` from disk, so the new pages are live as soon as this finishes, and
+   no restart is needed for them.
+
+6. Restart only the services whose code changed:
+   - the API (`crates/filltax/src/api/`) or the outlier rule in `filltax-core/src/costs.rs`:
+     `sudo systemctl restart filltax-api`
+   - the collector or the decoders (`cmd/grpc.rs`, `cmd/pipeline.rs`, `crates/filltax-decode/`):
+     `sudo systemctl restart filltax-collector`
+   - the poller (`cmd/poll.rs`, the CoinGecko client): `sudo systemctl restart filltax-poller`
+
+   The costs, refresh and cross-check timers run the new binary at their next run on their own.
+
+7. Check:
+
+   ```sh
+   systemctl is-active filltax-collector filltax-poller filltax-api && curl -s http://127.0.0.1:8095/api/health
+   ```
+
+   Then open https://filltax.mev.live.
+
+To recompute costs after a change to the cost maths, run
+`filltax costs --from <unix seconds> --minutes <span>`. Newer rows replace older ones.
