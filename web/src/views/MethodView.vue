@@ -79,7 +79,8 @@ import Attribution from '@/components/Attribution.vue'
         Fills whose total cost or venue gap is beyond ±2,000 bps (20%) are left out of medians, averages and rankings, and listed
         separately with their transactions. That far from CoinGecko's price the reference is usually the problem: a price from a thin
         or stale pool, or a token quoted in another token whose own price is off. Some are real (a huge order on a thin curve), and
-        they stay one click away.
+        they stay one click away. So are dust fills whose landing cost is over 2,000 bps: a normal priority fee on a swap worth a
+        fraction of a cent comes to millions of bps, and a single one would swamp every average it is in.
       </p>
 
       <h2>The pre-trade check</h2>

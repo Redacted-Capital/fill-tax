@@ -80,7 +80,7 @@ pub async fn run(cfg: &Config, ch: clickhouse::Client, a: Args) -> Result<()> {
                 *skipped.entry(k).or_default() += n;
             }
             for f in r.fills.iter().filter(|f| watch.is_empty() || watch.contains(&f.token)) {
-                if filltax_core::costs::is_outlier(f.total_bps, f.venue_gap_bps) {
+                if filltax_core::costs::is_outlier(f.total_bps, f.venue_gap_bps, f.landing_bps) {
                     outliers += 1;
                 } else {
                     totals.push(f.total_bps);

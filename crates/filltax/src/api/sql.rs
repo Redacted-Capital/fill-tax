@@ -121,7 +121,7 @@ impl Where {
 }
 
 pub fn outlier_free() -> String {
-    format!("abs(total_bps) <= {OUTLIER_BPS} AND abs(venue_gap_bps) <= {OUTLIER_BPS}")
+    format!("abs(total_bps) <= {OUTLIER_BPS} AND abs(venue_gap_bps) <= {OUTLIER_BPS} AND ifNull(landing_bps, 0) <= {OUTLIER_BPS}")
 }
 
 impl Filter {

@@ -30,15 +30,17 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// Bumped whenever the cost maths changes.
 pub const COST_VERSION: u16 = 1;
 
-/// Fills whose total cost or venue gap is beyond this many bps either way are left out of
-/// medians and rankings and listed as outliers. That far from CoinGecko's price, the reference
-/// itself is the likely problem (a stale or thin-pool price, a token quoted in another token
-/// whose own price is off), not what the trader paid.
+/// Fills whose total cost or venue gap is beyond this many bps either way, or whose landing
+/// cost is above it, are left out of medians and rankings and listed as outliers. That far from
+/// CoinGecko's price, the reference itself is the likely problem (a stale or thin-pool price, a
+/// token quoted in another token whose own price is off), not what the trader paid. Landing
+/// above it is a dust fill: a normal priority fee on a swap worth fractions of a cent comes to
+/// millions of bps and would swamp every average it is in.
 pub const OUTLIER_BPS: f64 = 2000.0;
 
 /// Whether a fill is an outlier in the sense of [`OUTLIER_BPS`].
-pub fn is_outlier(total_bps: f64, venue_gap_bps: f64) -> bool {
-    !(total_bps.abs() <= OUTLIER_BPS && venue_gap_bps.abs() <= OUTLIER_BPS)
+pub fn is_outlier(total_bps: f64, venue_gap_bps: f64, landing_bps: Option<f64>) -> bool {
+    !(total_bps.abs() <= OUTLIER_BPS && venue_gap_bps.abs() <= OUTLIER_BPS && landing_bps.unwrap_or(0.0) <= OUTLIER_BPS)
 }
 
 /// A fill's other balance changes are dust if worth less than this share of the given side.
@@ -601,6 +603,17 @@ pub fn analyse_slot(txs: &[TxIn], prices: &dyn PriceBook) -> BlockCosts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outliers_include_dust_landing() {
+        assert!(!is_outlier(150.0, -40.0, Some(12.0)));
+        assert!(!is_outlier(150.0, -40.0, None));
+        assert!(!is_outlier(-2000.0, 2000.0, Some(2000.0)));
+        assert!(is_outlier(2500.0, 0.0, None));
+        assert!(is_outlier(0.0, -2500.0, Some(0.0)));
+        // a 75,000-lamport priority fee on a swap worth a hundredth of a cent
+        assert!(is_outlier(100.0, 10.0, Some(72_535_571_892.0)));
+    }
 
     /// A leg on pool `P`: (mint, amount) in, (mint, amount) out, (price before, price after).
     fn leg(user: &str, (mint_in, a_in): (&str, u64), (mint_out, a_out): (&str, u64), (pb, pa): (f64, f64)) -> LegIn {
