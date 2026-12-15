@@ -5,7 +5,7 @@
 use anyhow::Result;
 use filltax_core::Config;
 use filltax_core::coingecko::CoinGecko;
-use filltax_core::crosscheck::{OurLeg, compare, parse_trades};
+use filltax_core::crosscheck::{OurLeg, compare, parse_trades, window};
 use filltax_core::rows::{CrossCheckRow, now_ms};
 use std::collections::HashSet;
 
@@ -62,22 +62,34 @@ pub async fn run(cfg: &Config, ch: clickhouse::Client, pools: usize) -> Result<(
             }
         };
         let cg_trades = parse_trades(&v);
-        // signatures live in txs; look up only this pool's transactions there
-        let legs: Vec<LegAmounts> = ch
-            .query(
-                "SELECT base58Encode(t.signature) AS signature, l.block_time AS block_time, l.mint_in AS mint_in, \
-                 l.mint_out AS mint_out, l.amount_in AS amount_in, l.amount_out AS amount_out, \
-                 l.decimals_in AS decimals_in, l.decimals_out AS decimals_out \
-                 FROM (SELECT * FROM swap_legs FINAL WHERE pool = ? AND block_time > now() - INTERVAL 2 DAY) AS l \
-                 INNER JOIN (SELECT DISTINCT slot, tx_index, signature FROM txs \
-                   WHERE block_time > now() - INTERVAL 2 DAY AND (slot, tx_index) IN \
-                   (SELECT slot, tx_index FROM swap_legs WHERE pool = ? AND block_time > now() - INTERVAL 2 DAY)) AS t \
-                 ON l.slot = t.slot AND l.tx_index = t.tx_index",
-            )
-            .bind(&p.pool)
-            .bind(&p.pool)
-            .fetch_all()
-            .await?;
+        // Only our legs inside the span of CoinGecko's trades are compared. On a busy pool their
+        // last 300 trades cover minutes, where two days of our legs ran past the job's memory cap.
+        // Signatures live in txs; look up only this pool's transactions there.
+        let legs: Vec<LegAmounts> = match window(&cg_trades, |slot| captured.contains(&slot)) {
+            None => Vec::new(),
+            Some((start, end)) => {
+                ch.query(
+                    "SELECT base58Encode(t.signature) AS signature, l.block_time AS block_time, l.mint_in AS mint_in, \
+                     l.mint_out AS mint_out, l.amount_in AS amount_in, l.amount_out AS amount_out, \
+                     l.decimals_in AS decimals_in, l.decimals_out AS decimals_out \
+                     FROM (SELECT * FROM swap_legs FINAL WHERE pool = ? AND block_time >= ? AND block_time <= ?) AS l \
+                     INNER JOIN (SELECT DISTINCT slot, tx_index, signature FROM txs \
+                       WHERE block_time >= ? AND block_time <= ? AND (slot, tx_index) IN \
+                       (SELECT slot, tx_index FROM swap_legs WHERE pool = ? AND block_time >= ? AND block_time <= ?)) AS t \
+                     ON l.slot = t.slot AND l.tx_index = t.tx_index",
+                )
+                .bind(&p.pool)
+                .bind(start)
+                .bind(end)
+                .bind(start)
+                .bind(end)
+                .bind(&p.pool)
+                .bind(start)
+                .bind(end)
+                .fetch_all()
+                .await?
+            }
+        };
         let ui = |a: u64, d: u8| a as f64 / 10f64.powi(i32::from(d));
         let ours: Vec<OurLeg> = legs
             .iter()
