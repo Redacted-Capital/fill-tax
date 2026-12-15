@@ -2,7 +2,7 @@
 // The fills behind a number: paged from the API with the same filters the number used.
 import { ref, watch } from 'vue'
 import type { Fill, FillFilter, FillsResp } from '@/api'
-import { get } from '@/api'
+import { get, latestOnly } from '@/api'
 import { amount, bps, dex, route, short, solscan, usd, utc, ago } from '@/format'
 
 const props = withDefaults(defineProps<{ filter: FillFilter; sort?: string; perPage?: number; hideToken?: boolean }>(), {
@@ -37,20 +37,23 @@ const headers = [
 
 const allIn = (f: Fill) => f.total_bps + (f.landing_bps ?? 0)
 
+const begin = latestOnly()
 async function load() {
+  const current = begin()
   loading.value = true
   error.value = ''
   try {
-    data.value = await get<FillsResp>('fills', {
+    const d = await get<FillsResp>('fills', {
       ...props.filter,
       sort: props.sort,
       limit: itemsPerPage.value,
       offset: (page.value - 1) * itemsPerPage.value,
     })
+    if (current()) data.value = d
   } catch (e) {
-    error.value = (e as Error).message
+    if (current()) error.value = (e as Error).message
   } finally {
-    loading.value = false
+    if (current()) loading.value = false
   }
 }
 

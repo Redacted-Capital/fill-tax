@@ -91,8 +91,9 @@ mainnet blocks they were under 1% of swap legs.
 
 A fill whose total cost or venue gap is beyond ±2,000 bps is an **outlier**: usually a dust
 trade, a route through a token priced off a thin pool, or a transaction we decode only in part.
-Outliers are left out of medians and rankings and listed separately, so they can be checked one
-by one.
+So is a dust fill whose landing cost alone is over 2,000 bps: a normal priority fee on a swap
+worth a fraction of a cent comes to millions of bps. Outliers are left out of medians, averages
+and rankings and listed separately, so they can be checked one by one.
 
 ### The cross-check
 
@@ -165,8 +166,8 @@ Filters, on every endpoint where they fit: `days` (1–30), `token`, `side`, `si
   `cg_calls`.
 - `crates/filltax`: the `filltax` command, and the API (`src/api`).
 - `web/`: the web app (Vue 3, Vite, Vuetify).
-- `schema/`: ClickHouse tables. `deploy/`: ClickHouse config, systemd units and the nginx site. `docs/DEPLOY.md`:
-  how to run it on a server.
+- `schema/`: ClickHouse tables. `deploy/`: ClickHouse config, systemd units (and a read-only
+  check of their caps) and the nginx site. `docs/DEPLOY.md`: how to run it on a server.
 
 ## Run it locally
 

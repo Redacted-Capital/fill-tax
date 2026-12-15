@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import type { BreakdownResp, FillFilter, Group, TokenPage } from '@/api'
-import { fillsLink, get } from '@/api'
+import { fillsLink, get, latestOnly } from '@/api'
 import { MIN_GROUP, bps, count, group, pct, plural, price, route as routeName, usd, utc, ago, solscan } from '@/format'
 import SignedBars, { type BarRow } from '@/components/SignedBars.vue'
 import { splitRows } from '@/split'
@@ -21,9 +21,11 @@ const sort = ref('newest')
 const mint = computed(() => String(route.params.mint))
 const filter = computed<FillFilter>(() => ({ days: days.value, token: mint.value }))
 
+const begin = latestOnly()
 watch(
   filter,
   async (f) => {
+    const current = begin()
     loading.value = true
     error.value = ''
     try {
@@ -31,12 +33,13 @@ watch(
         get<TokenPage>(`token/${f.token}`, { days: f.days }),
         ...['size', 'route', 'side'].map((b) => get<BreakdownResp>('breakdown', { ...f, by: b })),
       ])
+      if (!current()) return
       page.value = p
       by.value = Object.fromEntries(groups.map((g) => [g.by, g.groups]))
     } catch (e) {
-      error.value = (e as Error).message
+      if (current()) error.value = (e as Error).message
     } finally {
-      loading.value = false
+      if (current()) loading.value = false
     }
   },
   { immediate: true },

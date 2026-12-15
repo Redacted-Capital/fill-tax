@@ -5,7 +5,7 @@
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import type { BreakdownResp, FillFilter, Group } from '@/api'
-import { fillsLink, get } from '@/api'
+import { fillsLink, get, latestOnly } from '@/api'
 import { MIN_GROUP, bps, count, dex, pct, route as routeName, usd } from '@/format'
 import Attribution from '@/components/Attribution.vue'
 
@@ -36,7 +36,9 @@ const error = ref('')
 
 const filter = computed<FillFilter>(() => ({ days: days.value, side: side.value === 'all' ? undefined : side.value }))
 
+const begin = latestOnly()
 async function load() {
+  const current = begin()
   loading.value = true
   error.value = ''
   try {
@@ -45,12 +47,13 @@ async function load() {
       get<BreakdownResp>('breakdown', { ...f, by: by.value }),
       ...SIZES.map((s) => get<BreakdownResp>('breakdown', { ...f, by: by.value, size: s.key })),
     ])
+    if (!current()) return
     overall.value = all.groups.slice(0, MAX_ROWS)
     bySize.value = Object.fromEntries(SIZES.map((s, i) => [s.key, new Map(sized[i].groups.map((g) => [g.key, g]))]))
   } catch (e) {
-    error.value = (e as Error).message
+    if (current()) error.value = (e as Error).message
   } finally {
-    loading.value = false
+    if (current()) loading.value = false
   }
 }
 watch([filter, by], load, { immediate: true })

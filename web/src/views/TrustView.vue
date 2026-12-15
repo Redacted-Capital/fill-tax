@@ -141,7 +141,8 @@ const latestPools = computed(() => (cc.value?.pools ?? []).filter((p) => p.day_t
           <div class="card-title"><h2>What's left out</h2></div>
           <p class="mb-2">
             This week, <RouterLink :to="fillsLink({ days: 7, outliers: 'only' })">{{ count(summary.outliers) }} fills</RouterLink> had a total cost
-            or venue gap beyond ±{{ count(summary.outlier_bps) }} bps and are left out of medians and rankings
+            or venue gap beyond ±{{ count(summary.outlier_bps) }} bps, or were dust swaps whose landing cost alone was over
+            {{ count(summary.outlier_bps) }} bps, and are left out of medians and rankings
             (of {{ count((summary.all?.fills ?? 0) + summary.outliers) }}). They stay listed, with their transactions.
           </p>
           <p class="mb-0 small muted">

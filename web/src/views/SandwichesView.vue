@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import type { SandwichesResp } from '@/api'
-import { get } from '@/api'
+import { get, latestOnly } from '@/api'
 import { ago, bps, count, dex, short, solscan, usd, utc } from '@/format'
 import Attribution from '@/components/Attribution.vue'
 
@@ -13,17 +13,20 @@ const error = ref('')
 const loading = ref(false)
 const token = computed(() => (typeof route.query.token === 'string' ? route.query.token : undefined))
 
+const begin = latestOnly()
 watch(
   [days, token],
   async () => {
+    const current = begin()
     loading.value = true
     error.value = ''
     try {
-      data.value = await get<SandwichesResp>('sandwiches', { days: days.value, token: token.value })
+      const d = await get<SandwichesResp>('sandwiches', { days: days.value, token: token.value })
+      if (current()) data.value = d
     } catch (e) {
-      error.value = (e as Error).message
+      if (current()) error.value = (e as Error).message
     } finally {
-      loading.value = false
+      if (current()) loading.value = false
     }
   },
   { immediate: true },

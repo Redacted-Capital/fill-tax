@@ -83,8 +83,9 @@ const outliers = computed({
       />
     </div>
     <v-alert v-if="outliers === 'only'" type="info" variant="tonal" density="compact" class="mb-3">
-      Outliers: fills whose total cost or venue gap is beyond ±2,000 bps of CoinGecko's price. That far off, the reference price is
-      usually the problem (stale, or from a thin pool), not what the trader paid, so medians leave them out.
+      Outliers: fills whose total cost or venue gap is beyond ±2,000 bps of CoinGecko's price, where the reference price is usually
+      the problem (stale, or from a thin pool) rather than what the trader paid, and dust fills whose landing cost alone is over
+      2,000 bps, where a normal priority fee dwarfs a swap worth cents. Medians and averages leave them out.
       <RouterLink to="/method#outliers">More</RouterLink>
     </v-alert>
     <v-card class="pa-4">

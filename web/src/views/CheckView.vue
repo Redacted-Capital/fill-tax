@@ -2,7 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import type { Check, FillFilter, Summary, TokensResp } from '@/api'
-import { fillsLink, get } from '@/api'
+import { fillsLink, get, latestOnly } from '@/api'
 import { bps, count, dex, group, pct, route as routeName, usd } from '@/format'
 import SignedBars from '@/components/SignedBars.vue'
 import { splitRows } from '@/split'
@@ -73,12 +73,16 @@ function submit() {
   router.push({ query: { token: t, usd: String(usdv), side: side.value === 'either' ? undefined : side.value } })
 }
 
+/** A check the visitor has moved on from doesn't overwrite the newer one. */
+const begin = latestOnly()
 watch(
   () => route.query,
   async (q) => {
+    const current = begin()
     if (typeof q.token !== 'string' || typeof q.usd !== 'string') {
       result.value = null
       error.value = ''
+      loading.value = false
       return
     }
     token.value = q.token
@@ -87,12 +91,14 @@ watch(
     loading.value = true
     error.value = ''
     try {
-      result.value = await get<Check>('check', { token: q.token, usd: q.usd, side: q.side })
+      const r = await get<Check>('check', { token: q.token, usd: q.usd, side: q.side })
+      if (current()) result.value = r
     } catch (e) {
+      if (!current()) return
       error.value = (e as Error).message
       result.value = null
     } finally {
-      loading.value = false
+      if (current()) loading.value = false
     }
   },
   { immediate: true },

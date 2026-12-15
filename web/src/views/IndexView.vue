@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import type { BreakdownResp, FillFilter, Group, Summary, TokenAgg, TokensResp } from '@/api'
-import { fillsLink, get } from '@/api'
+import { fillsLink, get, latestOnly } from '@/api'
 import { MIN_GROUP, bps, count, dex, group, pct, plural, route as routeName, usd, utc } from '@/format'
 import SignedBars, { type BarRow } from '@/components/SignedBars.vue'
 import HourColumns from '@/components/HourColumns.vue'
@@ -21,7 +21,9 @@ const error = ref('')
 
 const filter = computed<FillFilter>(() => ({ days: days.value, side: side.value === 'all' ? undefined : side.value }))
 
+const begin = latestOnly()
 async function load() {
+  const current = begin()
   loading.value = true
   error.value = ''
   try {
@@ -31,13 +33,14 @@ async function load() {
       get<TokensResp>('tokens', f),
       ...['size', 'route', 'dex', 'hour'].map((b) => get<BreakdownResp>('breakdown', { ...f, by: b })),
     ])
+    if (!current()) return
     summary.value = s
     tokens.value = t.tokens
     by.value = Object.fromEntries(groups.map((g) => [g.by, g.groups]))
   } catch (e) {
-    error.value = (e as Error).message
+    if (current()) error.value = (e as Error).message
   } finally {
-    loading.value = false
+    if (current()) loading.value = false
   }
 }
 watch(filter, load, { immediate: true })
@@ -109,7 +112,8 @@ const tokenHeaders = [
         <p class="small muted mb-3">
           {{ count(all.fills) }} fills from {{ utc(all.first_fill) }} to {{ utc(all.last_fill) }}.
           <RouterLink :to="fillsLink({ ...filter, outliers: 'only' })">{{ count(summary.outliers) }} outliers</RouterLink>
-          beyond ±{{ count(summary.outlier_bps) }} bps are left out (see <RouterLink to="/method#outliers">Method</RouterLink>).
+          are left out: fills beyond ±{{ count(summary.outlier_bps) }} bps in total cost or venue gap, and dust fills whose landing
+          cost alone is over {{ count(summary.outlier_bps) }} bps (see <RouterLink to="/method#outliers">Method</RouterLink>).
         </p>
         <v-row dense class="mb-2">
           <v-col cols="6" md="2"><StatTile label="Fills priced" :value="count(all.fills)" :to="fillsLink(filter)" /></v-col>

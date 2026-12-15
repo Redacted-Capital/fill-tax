@@ -158,7 +158,8 @@ sudo systemctl enable --now filltax-costs.timer filltax-crosscheck.timer
 | `filltax-api` | read-only API and the web app on 127.0.0.1:8095 (step 8); no CoinGecko calls | 192M | 50% |
 | `clickhouse-server` (drop-in) | database (MemoryHigh 1536M) | 1792M | 200% |
 
-Every unit sets `OOMScoreAdjust=1000`.
+Every unit sets `OOMScoreAdjust=1000`. `deploy/check-caps.sh` (read-only) confirms each unit's
+slice, memory cap and OOM score, as loaded and as running.
 
 ## 7. After an hour: set the raw retention
 
@@ -187,9 +188,8 @@ web app from `web/dist`. It listens on a loopback address only (`API_LISTEN`, de
 front of it. Responses are cached for a minute (`API_CACHE_S`) and at most four queries run at a
 time. It makes no CoinGecko calls, so visitors spend no credits.
 
-The web app is static files. Build them on another machine with Node 20+ and copy them over;
-on a host with memory to spare, `(cd web && npm ci --ignore-scripts && npm run build)` there
-works too.
+The web app is static files. Build them on another machine with Node 20+ and copy them over,
+or build them on the host under the same memory cap as the Rust build (see "Updating", step 6).
 
 ```sh
 (cd web && npm ci --ignore-scripts && npm run build) && scp -r web/dist <host>:<checkout>/web/   # on the build machine
@@ -223,8 +223,8 @@ a CNAME to the domain the host already serves.
 
 ## Memory
 
-Fill Tax is built to run next to services that matter more. On the host this guide was written
-for, 3 GB of 30 GB was free, so:
+Fill Tax is built to run next to services that matter more, on a host with little memory to
+spare, so:
 
 - **One cap for everything.** The services, the timers and the ClickHouse server all run in
   `filltax.slice`: at most 2.5 GB in all (`MemoryMax=2560M`); above 2 GB (`MemoryHigh`) the
@@ -311,21 +311,50 @@ when its part of the repo didn't change: `git pull` lists the files.
    cd ~/repos/fill-tax && systemd-run --user --scope -q -p MemoryMax=1536M -p MemorySwapMax=0 -p CPUQuota=200% sh -c 'f=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.max; echo "build cap: $(cat $f)"; [ "$(cat $f)" = 1610612736 ] && exec choom -n 1000 -- nice cargo build --release -j1'
    ```
 
-3. When `schema/` changed: `target/release/filltax migrate`.
-4. When `deploy/systemd/` changed: `deploy/systemd/install.sh`.
-5. When `web/` changed, build the web app. It ends with `✓ built in …s`. Run
-   `npm ci --ignore-scripts` first if `web/package*.json` changed:
+3. When `deploy/clickhouse/` changed, install what changed, then restart ClickHouse with the
+   collector stopped (it resumes a little before the last slot it stored):
+   - `config.d/*.xml`:
+     `sudo install -m 0644 -t /etc/clickhouse-server/config.d deploy/clickhouse/config.d/filltax.xml deploy/clickhouse/config.d/filltax-listen.xml`
+   - `clickhouse-server.service.d/filltax-limits.conf`:
+     `sudo install -m 0644 -t /etc/systemd/system/clickhouse-server.service.d deploy/clickhouse/clickhouse-server.service.d/filltax-limits.conf && sudo systemctl daemon-reload`
+   - `make-users.sh`: `deploy/clickhouse/make-users.sh .env`
 
    ```sh
-   cd ~/repos/fill-tax/web && nice npm run build 2>&1 | tail -3
+   sudo systemctl stop filltax-collector && sudo systemctl restart clickhouse-server && sudo systemctl start filltax-collector
+   sudo ss -ltnp | grep clickhouse && target/release/filltax check-clickhouse   # 127.0.0.1 and [::1] only
    ```
+
+4. When `schema/` changed: `target/release/filltax migrate`.
+5. When `deploy/systemd/` changed, install the units, then restart the running ones whose file
+   changed (a slice or memory cap usually applies at the reload, but `OOMScoreAdjust` and
+   `Slice` only when the process restarts):
+
+   ```sh
+   deploy/systemd/install.sh
+   sudo systemctl restart filltax-<name>.service      # each of collector, poller, api whose file changed
+   sudo systemctl restart filltax-<name>.timer        # each changed timer, so its new schedule applies
+   ```
+
+   The costs, refresh and cross-check services are started by their timers and pick up their
+   new files at their next run. Step 8's `check-caps.sh` shows anything still on its old caps.
+
+6. When `web/` changed, build the web app under the same cap as the Rust build (the type check
+   takes about 1 GB). It first prints `build cap: 1610612736` and ends with `✓ built in …s`:
+
+   ```sh
+   cd ~/repos/fill-tax/web && systemd-run --user --scope -q -p MemoryMax=1536M -p MemorySwapMax=0 -p CPUQuota=200% sh -c 'f=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.max; echo "build cap: $(cat $f)"; [ "$(cat $f)" = 1610612736 ] && choom -n 1000 -- nice npm run build 2>&1 | tail -3'
+   ```
+
+   When `web/package*.json` changed, run the same command with `npm ci --ignore-scripts` in
+   place of `npm run build` first. Or build on another machine and copy it over:
+   `(cd web && npm run build) && scp -r web/dist <host>:repos/fill-tax/web/`.
 
    The API serves `web/dist` from disk, so the new pages are live as soon as this finishes, and
    no restart is needed for them. A build keeps the previous builds' files in `web/dist/assets`,
    so pages opened before it keep working; they're small, but `rm -rf web/dist` before a build
    clears them if they ever pile up.
 
-6. Restart only the services whose code changed:
+7. Restart only the services whose code changed:
    - the API (`crates/filltax/src/api/`) or the outlier rule in `filltax-core/src/costs.rs`:
      `sudo systemctl restart filltax-api`
    - the collector or the decoders (`cmd/grpc.rs`, `cmd/pipeline.rs`, `crates/filltax-decode/`):
@@ -334,10 +363,12 @@ when its part of the repo didn't change: `git pull` lists the files.
 
    The costs, refresh and cross-check timers run the new binary at their next run on their own.
 
-7. Check:
+8. Check that the services run, and that everything Fill Tax runs, ClickHouse included, is in
+   `filltax.slice` with the caps its files set. `check-caps.sh` is read-only, needs no sudo,
+   shows loaded and live values, and ends with `all caps in place`:
 
    ```sh
-   systemctl is-active filltax-collector filltax-poller filltax-api && curl -s http://127.0.0.1:8095/api/health
+   cd ~/repos/fill-tax && systemctl is-active filltax-collector filltax-poller filltax-api && curl -s http://127.0.0.1:8095/api/health && echo && deploy/check-caps.sh
    ```
 
    Then open https://filltax.mev.live.

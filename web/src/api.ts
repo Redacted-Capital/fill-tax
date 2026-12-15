@@ -291,6 +291,19 @@ export async function get<T>(path: string, params: object = {}): Promise<T> {
   return JSON.parse(text) as T
 }
 
+/**
+ * For a page that reloads when its filters change, so that a slow answer to an older request
+ * can't overwrite a newer one (7 days → 30 days → 7 days must end on 7 days). Call the returned
+ * function at the start of each load; the check it gives back is false once a newer load began.
+ */
+export function latestOnly(): () => () => boolean {
+  let n = 0
+  return () => {
+    const mine = ++n
+    return () => mine === n
+  }
+}
+
 /** A route location for the fills list with these filters. */
 export function fillsLink(f: FillFilter): { path: string; query: Record<string, string> } {
   const q: Record<string, string> = {}
