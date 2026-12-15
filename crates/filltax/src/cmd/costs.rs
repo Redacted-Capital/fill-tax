@@ -6,6 +6,7 @@ use anyhow::Result;
 use filltax_core::Config;
 use filltax_core::costs::{SeriesBook, Skip, TxIn, analyse_slot};
 use filltax_core::rows::{FillCostRow, LegRow, SandwichRow, TxRow, now_ms};
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub struct Args {
@@ -22,6 +23,28 @@ struct PricePoint {
     mint: String,
     ts: u32,
     price_usd: f64,
+}
+
+/// The rows `FINAL` would return, without it: of the rows sharing a sorting key, the one with the
+/// highest `decoder_version` (`txs` and `swap_legs` are `ReplacingMergeTree(decoder_version)`).
+/// Neither table is sorted by time, so `FINAL` merged the whole day's partition in key order to
+/// return a few minutes of rows, and on a busy day that went over the per-query memory limit. A
+/// plain read streams and holds only the chunk.
+fn latest<T, K: std::hash::Hash + Eq>(rows: Vec<T>, key: impl Fn(&T) -> K, version: impl Fn(&T) -> u16) -> Vec<T> {
+    let mut best: HashMap<K, T> = HashMap::with_capacity(rows.len());
+    for r in rows {
+        match best.entry(key(&r)) {
+            Entry::Occupied(mut e) => {
+                if version(&r) >= version(e.get()) {
+                    e.insert(r);
+                }
+            }
+            Entry::Vacant(e) => {
+                e.insert(r);
+            }
+        }
+    }
+    best.into_values().collect()
 }
 
 /// CoinGecko onchain prices around [from, to), allowing `gap` either side.
@@ -56,9 +79,11 @@ pub async fn run(cfg: &Config, ch: clickhouse::Client, a: Args) -> Result<()> {
     while t < to {
         let t2 = (t + CHUNK_S).min(to);
         let txs: Vec<TxRow> =
-            ch.query("SELECT ?fields FROM txs FINAL WHERE block_time >= ? AND block_time < ?").bind(t).bind(t2).fetch_all().await?;
+            ch.query("SELECT ?fields FROM txs WHERE block_time >= ? AND block_time < ?").bind(t).bind(t2).fetch_all().await?;
+        let txs = latest(txs, |r| (r.slot, r.tx_index), |r| r.decoder_version);
         let legs: Vec<LegRow> =
-            ch.query("SELECT ?fields FROM swap_legs FINAL WHERE block_time >= ? AND block_time < ?").bind(t).bind(t2).fetch_all().await?;
+            ch.query("SELECT ?fields FROM swap_legs WHERE block_time >= ? AND block_time < ?").bind(t).bind(t2).fetch_all().await?;
+        let legs = latest(legs, |r| (r.pool.clone(), r.slot, r.tx_index, r.leg_idx), |r| r.decoder_version);
         let book = price_book(&ch, t, t2, gap).await?;
         let mut legs_of: HashMap<(u64, u32), Vec<LegRow>> = HashMap::new();
         for l in legs {
@@ -108,4 +133,21 @@ pub async fn run(cfg: &Config, ch: clickhouse::Client, a: Args) -> Result<()> {
         println!("  skipped {n:>8}  {k:?}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::latest;
+
+    #[test]
+    fn latest_keeps_the_highest_version_per_key_like_final() {
+        // (key, decoder_version, tag)
+        let rows = vec![(1, 3, "a"), (2, 1, "b"), (1, 5, "c"), (1, 4, "d"), (3, 2, "e"), (2, 1, "f")];
+        let mut out = latest(rows, |r| r.0, |r| r.1);
+        out.sort();
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0], (1, 5, "c"));
+        assert_eq!((out[1].0, out[1].1), (2, 1)); // either copy: a replayed row is identical
+        assert_eq!(out[2], (3, 2, "e"));
+    }
 }

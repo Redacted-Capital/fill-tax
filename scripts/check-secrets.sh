@@ -60,7 +60,7 @@ if [ "$history" = 1 ]; then
         hits="$(git log --all -p --no-color | grep -cE -- "$p" || true)"
         [ "$hits" = 0 ] || { echo "history: $hits line(s) match $p (run gitleaks git . to locate)"; fail=1; }
     done
-    leaked_env="$(git log --all --name-only --format= | grep -E '(^|/)\.env($|\.)' | sort -u || true)"
+    leaked_env="$(git log --all --name-only --format= | grep -E '(^|/)\.env($|\.)' | grep -vE '(^|/)\.env\.example$' | sort -u || true)"
     [ -z "$leaked_env" ] || { echo "history contains env files:"; echo "$leaked_env"; fail=1; }
 fi
 
