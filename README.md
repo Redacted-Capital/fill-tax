@@ -252,7 +252,11 @@ cargo run --release -- storage
 ```
 
 The results are in ClickHouse (`fill_costs`, `sandwiches`, `cross_check_daily`). Prices from a
-single poll are minutes away from the blocks; each fill records how far (`price_age_s`).
+single poll are minutes away from the blocks; each fill records how far (`price_age_s`). A fill
+is priced only from prices within three poll intervals of its block (3 hours on a Demo key,
+3 minutes on a paid plan), so with a paid key run `poll` soon after `collect`. `crosscheck`
+compares only CoinGecko trades in the blocks you collected: the busiest pools' last 300 trades
+can all be newer than 20 blocks, and those rows then show n/a, with nothing to compare.
 
 To browse them in the web app (Node 20+):
 
