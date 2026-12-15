@@ -2,6 +2,10 @@
 
 What traders really pay on long-tail Solana swaps.
 
+**Live: [filltax.mev.live](https://filltax.mev.live)**. Built for the Superteam Earn × CoinGecko
+"Long Tail" hackathon (Trading track); the hosted index has priced the watchlist's swaps on
+Solana mainnet since 10 Dec 2026.
+
 Fill Tax captures swaps of a watchlist of long-tail Solana tokens as they land on chain. It
 prices each fill against CoinGecko's price for the token, in basis points, and splits the cost:
 
@@ -15,9 +19,14 @@ paid, the cheapest route and venue seen, how often they got sandwiched, and a sl
 A cost index, token pages and a daily cross-check against CoinGecko's trade feed sit beside it,
 and every figure links to the transactions behind it.
 
-> Status: in development for the Superteam Earn × CoinGecko "Long Tail" hackathon. Collection,
-> the cost split, the API and the web app work against real mainnet blocks; the hosted index
-> and the submission material (screenshots, video) come next.
+| | |
+|---|---|
+| ![The pre-trade check for a $100 buy of Punch: median all-in cost, where it goes, routes and venues](docs/screenshots/check.png) | ![Routes and DEXes: median all-in cost by route within each size, across every token](docs/screenshots/routes.png) |
+| **Check a trade**: what fills like it really paid, and where the cost went | **Routes**: straight to a DEX, Jupiter, DFlow or a bot, size by size |
+| ![Cost index: fills priced, median all-in cost by size and by route](docs/screenshots/index.png) | ![Cross-check: our capture against CoinGecko's trade feed, by day and by pool](docs/screenshots/cross-check.png) |
+| **Cost index**: by size, route, DEX and hour | **Cross-check**: our capture against CoinGecko's own trade feed |
+
+Screenshots of the live site on 15 Dec 2026.
 
 ## How it works
 
@@ -86,8 +95,8 @@ curve through each trade rather than from the vaults; for buys that name the SOL
 the cap. An event is used only from the DEX that
 emits it (Anchor events with the same name share a discriminator), and a pool price that
 doesn't bracket the swap's own fill is dropped. Not priced yet (so unsplit): Raydium
-LaunchLab, Meteora DBC, and Pump.fun curves quoted in a token other than SOL; in five saved
-mainnet blocks they were under 1% of swap legs.
+LaunchLab, Meteora DBC, and Pump.fun curves quoted in a token other than SOL (see "Known
+issues" for their share).
 
 A fill whose total cost or venue gap is beyond ±2,000 bps is an **outlier**: usually a dust
 trade, a route through a token priced off a thin pool, or a transaction we decode only in part.
@@ -105,6 +114,60 @@ overlapped our blocks, we had all of CoinGecko's trades, CoinGecko listed all of
 On Pump.fun and some PumpSwap pools CoinGecko lists the pool-side amounts before the venue's
 fees, where we record what the trader paid and got; the difference there is the fee (0.77% on
 the pools we checked).
+
+## How CoinGecko API is used
+
+CoinGecko is the reference every fill is priced against, the source of the watchlist, and the
+check on our own capture. Every call goes over REST through one client
+(`crates/filltax-core/src/coingecko.rs`) that rate-limits, retries, stops at a monthly credit
+cap (`CG_MONTHLY_CREDIT_CAP`) and records each call in the `cg_calls` table (`filltax credits`
+compares the count with CoinGecko's `/key`). Prices are polled in batches, never streamed over
+the WebSocket.
+
+| Endpoint | What for | Hosted |
+|---|---|---|
+| `/onchain/pools/megafilter` | the watchlist: Solana pools sorted by 24-hour volume, with liquidity and volume floors and the GeckoTerminal score check; and the tokenized-stock pools (`rwa_stock`) | daily (`refresh`) |
+| `/coins/megafilter`, `/coins/list?include_platform=true` | Solana tokens that trade on major exchanges, mapped to their mints: the CEX-listed comparison group | daily |
+| `/coins/markets?category=…` | stablecoins and liquid staking tokens, which the watchlist leaves out | daily |
+| `/onchain/networks/solana/tokens/{mint}/pools` | each token's pools, to find those whose swaps don't name the mint; they go in the stream filter | daily |
+| `/onchain/simple/networks/solana/token_price/{addresses}` | the USD price of every watchlist token, the majors and the 100 most-swapped other tokens: the reference each fill is priced against, interpolated to its block time | every 60 s, 100 addresses a call |
+| `/simple/price` | exchange-wide prices for the CEX-listed group, to compare on-chain fills with centralised markets | every 60 s |
+| `/onchain/networks/solana/pools/{pool}/trades` | the daily cross-check: CoinGecko's trades for the 20 busiest pools against what we captured, by transaction signature | daily, 20 calls |
+| `/key`, `/ping` | plan and credit checks | on demand |
+
+Hosted on the Analyst plan this comes to about 6 credits a minute, roughly 270,000 a month. With
+a free Demo key everything except `refresh` works (see "What needs a paid CoinGecko plan").
+CoinGecko's figures in the web app carry "Data provided by CoinGecko" or "On-chain data provided
+by GeckoTerminal"; the costs are labelled as computed by Fill Tax.
+
+## How Solana is used
+
+Every figure comes from swaps that landed on Solana mainnet, decoded by Fill Tax itself.
+
+- **Capture.** `collect` subscribes to a Yellowstone gRPC stream (confirmed, no vote or failed
+  transactions) filtered to the watchlist's mints plus the pools whose swaps don't name the
+  mint: up to 1,000 accounts, split across transaction filters of at most 600. It re-reads the
+  watchlist every 10 minutes and swaps the filter on the open stream, and after a reconnect
+  resumes 32 slots before the last one it stored. On 10 Dec the filter caught 377 of 377
+  watchlist swaps in 30 sampled blocks (`filltax coverage`), at about 85 swap transactions a
+  second.
+- **Decoding** (`crates/filltax-decode`, no Solana SDK): legacy, v0 and v1 transactions, with
+  inner instructions rebuilt into a call tree. A swap leg is any program invocation that moves
+  one token in and another out, so every DEX, aggregator and prop AMM shows up without
+  per-DEX code. Each pool's price before the trade comes from its vault balances or its own
+  swap event (see "How a fill's cost is split").
+- **The trader's side:** the signer's net change in every token (SOL and wSOL together,
+  refundable rent left out), the route (straight to a DEX, Jupiter, DFlow, a trading bot or
+  another program), and platform or bot fees paid on the way.
+- **Landing cost:** the priority fee (the fee minus 5,000 lamports a signature) and tips, by
+  landing service, from the tip accounts each service publishes (`data/tip_accounts.csv`, with
+  a source link per row).
+- **Sandwiches:** within one slot, a buy and a sell on the same pool by the same wallet, the
+  sell returning more, with someone else's trade in between; the victim's loss is the
+  front-run's price move.
+- **JSON-RPC:** `getBlock` feeds `collect --source rpc-blocks`, the same pipeline without gRPC
+  (how it runs locally); also pool account owners, and the real transactions the decoder is
+  tested on. Every fill links to its transaction on Solscan.
 
 ## The web app
 
@@ -236,18 +299,22 @@ watchlist.
 | `filltax fixture --program <id>` | save real transactions as decoder test fixtures |
 | `filltax fixture-block [--slot N]` | save whole blocks' swap transactions as cost-split test blocks |
 
-## Data sources
-
-- [CoinGecko API](https://www.coingecko.com/en/api): token prices (onchain and exchange-wide),
-  the watchlist (pool and coin megafilters), pool lists and pool trades (the cross-check).
-  On-chain data is provided by [GeckoTerminal](https://www.geckoterminal.com). The cost
-  scores are computed by Fill Tax.
-- Solana mainnet: swaps from a Yellowstone gRPC stream, and JSON-RPC for pool owners and tests.
-- Landing-service tip accounts: `data/tip_accounts.csv`, each from the provider's own docs
-  (source link per row).
-
 ## Known issues
 
+- **Outliers were 13% of the week's fills** (587,261 of 4.44 million in the 7 days to 15 Dec
+  16:00 UTC), most of them from a surge of trading on 14 Dec; from 23:00 UTC that day to 15:43
+  UTC on 15 Dec they were 4.5%. They are left out of medians, averages and rankings and listed
+  on the Fills page. Three causes:
+  - **a pool quoted in a token whose own price is off**: the venue gap goes beyond ±2,000 bps
+    (on 14 Dec, BEAT and ZEC pools quoted in two tokens off the watchlist);
+  - **a transaction that does more than the swap**: a coin's creator sweeping their PumpSwap
+    creator fees in the same transaction as a buy. The fill is the signer's net change, so the
+    swept fees make the buy look far cheaper than it was;
+  - **dust**: on a swap worth cents, a normal priority fee comes to more than 2,000 bps.
+- **Not split yet: Raydium LaunchLab, Meteora DBC, and Pump.fun curves quoted in a token other
+  than SOL.** Their fills are shown as unsplit. In the 24 hours to 15 Dec 16:00 UTC they were
+  0.67%, 0.12% and at most 3.65% of 4.0 million watchlist legs (the last counts every Pump.fun
+  curve leg).
 - When two wallets sign one transaction and trade the same pool (one buys, the other sells),
   the other signer's leg is counted in the fee payer's split. The total is right; fee + impact
   and the residual are off by the other leg.
