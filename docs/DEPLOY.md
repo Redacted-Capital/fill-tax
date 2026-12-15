@@ -44,7 +44,7 @@ git config core.sshCommand 'ssh -i ~/.ssh/filltax_deploy -o IdentitiesOnly=yes' 
 Then:
 
 ```sh
-cp env.example .env && chmod 600 .env
+cp .env.example .env && chmod 600 .env
 openssl rand -hex 24            # run twice: one password for the writer, one for the reader
 ```
 

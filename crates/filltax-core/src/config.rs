@@ -1,4 +1,4 @@
-//! Settings from the environment (the gitignored `.env`; see `env.example`).
+//! Settings from the environment (the gitignored `.env`; see `.env.example`).
 //!
 //! Secrets (ClickHouse password, gRPC token, CoinGecko key) are never printed: `Debug` shows
 //! only whether they are set.

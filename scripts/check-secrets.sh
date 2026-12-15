@@ -14,14 +14,19 @@ history=0
 [ "${1:-}" = "--history" ] && history=1
 
 if command -v gitleaks >/dev/null; then
-    gitleaks dir --redact --no-banner . || fail=1
+    # only the files that would be committed: a plain `gitleaks dir .` also reads the ignored
+    # .env, build output and node_modules
+    snap="$(mktemp -d)"
+    trap 'rm -rf "$snap"' EXIT
+    git ls-files -co --exclude-standard -z | xargs -0 -I{} sh -c '[ -f "$1" ] && mkdir -p "$2/$(dirname "$1")" && cp "$1" "$2/$1" || true' sh {} "$snap"
+    (cd "$snap" && gitleaks dir --redact --no-banner --config "$OLDPWD/.gitleaks.toml" .) || fail=1
     if [ "$history" = 1 ]; then gitleaks git --redact --no-banner . || fail=1; fi
 else
     echo "gitleaks not installed; running pattern checks only (https://github.com/gitleaks/gitleaks)"
 fi
 
 # 1. no env file other than the examples is tracked or about to be
-envs="$(git ls-files -co --exclude-standard | grep -E '(^|/)\.env($|\.)' || true)"
+envs="$(git ls-files -co --exclude-standard | grep -E '(^|/)\.env($|\.)' | grep -vE '(^|/)\.env\.example$' || true)"
 if [ -n "$envs" ]; then
     echo "env files must not be committed:"; echo "$envs"; fail=1
 fi

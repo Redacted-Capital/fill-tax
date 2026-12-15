@@ -1,7 +1,7 @@
 # Local development and judging: a ClickHouse for Fill Tax, reachable from this machine only.
 # Not used on the production host (ClickHouse is installed directly there; see docs/DEPLOY.md).
 #
-#   cp env.example .env     # set CLICKHOUSE_PASSWORD
+#   cp .env.example .env    # set CLICKHOUSE_PASSWORD
 #   docker compose up -d clickhouse
 #   cargo run --release -- migrate
 services:

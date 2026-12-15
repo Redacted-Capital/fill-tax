@@ -176,7 +176,7 @@ key. A free [Demo key](https://www.coingecko.com/en/api/pricing) is enough for e
 below. No gRPC access is needed: blocks come from Solana's public JSON-RPC.
 
 ```sh
-cp env.example .env               # set CLICKHOUSE_PASSWORD, COINGECKO_API_KEY and COINGECKO_PLAN=demo
+cp .env.example .env              # set CLICKHOUSE_PASSWORD, COINGECKO_API_KEY and COINGECKO_PLAN=demo
 docker compose up -d clickhouse
 cargo run --release -- migrate
 cargo run --release -- check-coingecko                                    # 2 credits

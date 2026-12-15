@@ -1,0 +1,18 @@
+# gitleaks settings for scripts/check-secrets.sh: the default rules, minus public data that
+# their generic-key rule mistakes for keys.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Public on-chain data: Solana account keys in the decoder test fixtures"
+paths = ['''^crates/filltax-decode/tests/fixtures/''']
+
+[[allowlists]]
+description = "Ethereum addresses in CoinGecko's documented trades response (crosscheck.rs test)"
+regexTarget = "secret"
+regexes = ['''^0x[0-9a-fA-F]{40}$''']
+
+[[allowlists]]
+description = "An empty key line in an example env file, matched with the line after it"
+regexTarget = "match"
+regexes = ['''COINGECKO_API_KEY=\s*\n''']
