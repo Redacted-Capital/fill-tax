@@ -18,7 +18,9 @@ const page = ref(1)
 const itemsPerPage = ref(props.perPage)
 const expanded = ref<string[]>([])
 
+// the expand toggle comes first: the table is wider than its card, so a last column is off screen
 const headers = [
+  { title: '', key: 'data-table-expand' },
   { title: 'Time', key: 'block_time', sortable: false },
   ...(props.hideToken ? [] : [{ title: 'Token', key: 'symbol', sortable: false }]),
   { title: 'Side', key: 'side', sortable: false },
@@ -32,7 +34,6 @@ const headers = [
   { title: 'Residual', key: 'residual_bps', sortable: false, align: 'end' as const },
   { title: 'Landing', key: 'landing_bps', sortable: false, align: 'end' as const },
   { title: 'Transaction', key: 'signature', sortable: false },
-  { title: '', key: 'data-table-expand' },
 ]
 
 const allIn = (f: Fill) => f.total_bps + (f.landing_bps ?? 0)
@@ -123,6 +124,7 @@ defineExpose({ reload: load })
         <tr>
           <td :colspan="columns.length" class="details">
             <div class="grid">
+              <div><span class="muted">Transaction</span> <a :href="solscan.tx(item.signature)" target="_blank" rel="noopener" class="mono">{{ short(item.signature, 8) }}</a></div>
               <div><span class="muted">Gave</span> {{ amount(item.amount_given) }} {{ item.given_symbol }}</div>
               <div><span class="muted">Got</span> {{ amount(item.amount_received) }} {{ item.received_symbol }}</div>
               <div><span class="muted">Value given</span> {{ usd(item.notional_usd) }}</div>
@@ -154,7 +156,11 @@ defineExpose({ reload: load })
   background: rgba(255, 255, 255, 0.02);
   padding: 10px 16px !important;
 }
+/* the row spans the whole table, which is wider than its card: keep the details in view */
 .grid {
+  position: sticky;
+  left: 16px;
+  max-width: min(1180px, calc(100vw - 96px));
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
   gap: 4px 24px;

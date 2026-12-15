@@ -61,6 +61,9 @@ watch([filter, by], load, { immediate: true })
 const name = (key: string) => (by.value === 'route' ? routeName(key) : dex(key))
 const enough = (g: Group | undefined): g is Group => !!g && g.fills >= MIN_GROUP && g.all_in_q[0] !== null
 const link = (key: string, size?: string) => fillsLink({ ...filter.value, [by.value]: key, size })
+/** Shown, but too few fills to be ranked: such a cell is dimmed and says why it has no tick. */
+const thin = (g: Group | undefined) => enough(g) && g.fills < MIN_BEST
+const thinNote = (g: Group) => `${count(g.fills)} fills: too few to rank as the cheapest (it takes ${MIN_BEST})`
 
 /** The cheapest group in each size column, among those with enough fills. */
 const cheapest = computed(() => {
@@ -120,7 +123,8 @@ const what = computed(() => (by.value === 'route' ? 'route' : 'DEX'))
           Routes and DEXes carry different trades (see median size below), and a bigger trade moves the price more, so compare
           within a column. Each cell is the median all-in cost of that {{ what }}'s fills in that size, with their count; it takes
           {{ MIN_GROUP }} fills to show one. <v-icon icon="mdi-check-bold" size="13" /> marks the cheapest in each size among
-          those with at least {{ MIN_BEST }} fills. Click a cell for its fills.
+          those with at least {{ MIN_BEST }} fills; a dimmed cell has fewer, so it isn't ranked even when its median is lower.
+          Click a cell for its fills.
         </p>
         <div class="matrix-wrap">
           <v-table density="compact" class="num matrix">
@@ -133,7 +137,13 @@ const what = computed(() => (by.value === 'route' ? 'route' : 'DEX'))
             <tbody>
               <tr v-for="g in overall" :key="g.key">
                 <td class="name">{{ name(g.key) }}</td>
-                <td v-for="s in SIZES" :key="s.key" class="text-right cell" :class="{ best: cheapest[s.key] === g.key }">
+                <td
+                  v-for="s in SIZES"
+                  :key="s.key"
+                  class="text-right cell"
+                  :class="{ best: cheapest[s.key] === g.key, thin: thin(bySize[s.key]?.get(g.key)) }"
+                  :title="thin(bySize[s.key]?.get(g.key)) ? thinNote(bySize[s.key]!.get(g.key)!) : undefined"
+                >
                   <template v-if="enough(bySize[s.key]?.get(g.key))">
                     <RouterLink :to="link(g.key, s.key)">
                       <v-icon v-if="cheapest[s.key] === g.key" icon="mdi-check-bold" size="13" aria-label="cheapest in this size" />
@@ -224,5 +234,8 @@ const what = computed(() => (by.value === 'route' ? 'route' : 'DEX'))
 .best a {
   color: var(--solana-green);
   font-weight: 600;
+}
+.thin {
+  opacity: 0.45;
 }
 </style>

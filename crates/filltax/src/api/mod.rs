@@ -1,8 +1,11 @@
 //! `filltax api`: the read-only HTTP API and the web app's static files.
 //!
 //! Reads ClickHouse as the read-only user (`CLICKHOUSE_READER_USER`), with `readonly=1` on
-//! every query besides. Responses are cached for a minute and at most a few queries run at a
+//! every query besides. Answers are cached (`API_CACHE_S`) and at most a few queries run at a
 //! time, so visitors can't load the database; they never reach CoinGecko (no key, no credits).
+//! An answer past its time is still served at once while a refresh runs behind it, and a
+//! background task keeps the pages' default views and recently visited answers fresh, one at a
+//! time, so a visitor rarely waits for ClickHouse.
 
 mod sql;
 
@@ -18,13 +21,14 @@ use filltax_core::Config;
 use filltax_core::costs::OUTLIER_BPS;
 use serde::{Deserialize, Serialize};
 use sql::{Agg, By, FillRow, Filter, Outliers, Sort};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
+use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 
@@ -50,6 +54,51 @@ const MAX_CACHE_ENTRIES: usize = 2000;
 const MAX_CACHE_BYTES: usize = 32 << 20;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(25);
 const NAMES_TTL: Duration = Duration::from_secs(600);
+/// Queries the API runs at once for visitors and the background together.
+const QUERY_SLOTS: usize = 4;
+/// Background refreshes run one request at a time, so visitors keep the other slots.
+const BACKGROUND_SLOTS: usize = 1;
+/// An answer past its time is still served (and refreshed behind it) for this much longer; after
+/// that the visitor waits for a fresh one rather than see old figures.
+const STALE_FOR: Duration = Duration::from_secs(3600);
+/// How often the background task looks for answers to refresh.
+const REFRESH_TICK: Duration = Duration::from_secs(30);
+/// The background task keeps answers visited within this long fresh...
+const KEEP_VISITED: Duration = Duration::from_secs(6 * 3600);
+/// ...up to this many of them, the most recently visited first (besides the default views).
+const KEEP_MAX: usize = 100;
+/// `/health` drives the "fills to" line in the top bar: cached this long, and never served stale.
+const HEALTH_TTL: Duration = Duration::from_secs(60);
+/// Browsers may keep an answer this long; the API's own cache answers in milliseconds anyway.
+const BROWSER_MAX_AGE: u64 = 60;
+
+/// The requests the web app's pages make with their default settings, exactly as it sends them.
+/// They are computed at startup and kept fresh, so the first visitor after a restart or a quiet
+/// spell doesn't wait for them. A request the web app stops making just costs a query now and then.
+const DEFAULT_VIEWS: [&str; 17] = [
+    "/summary?days=7",
+    "/tokens",
+    "/tokens?days=7",
+    "/breakdown?days=7&by=size",
+    "/breakdown?days=7&by=route",
+    "/breakdown?days=7&by=dex",
+    "/breakdown?days=7&by=hour",
+    "/breakdown?days=7&by=route&size=lt10",
+    "/breakdown?days=7&by=route&size=10",
+    "/breakdown?days=7&by=route&size=100",
+    "/breakdown?days=7&by=route&size=1k",
+    "/breakdown?days=7&by=route&size=10k",
+    "/breakdown?days=7&by=route&size=100k",
+    "/fills?sort=newest&limit=25&offset=0",
+    "/fills?outliers=only&sort=newest&limit=25&offset=0",
+    "/sandwiches?days=7",
+    "/crosscheck?days=30",
+];
+
+tokio::task_local! {
+    /// Set while a request is re-run in the background to refresh its cached answer.
+    static REFRESHING: ();
+}
 
 /// Majors aren't on the watchlist but appear as the other side of fills.
 const MAJOR_SYMBOLS: [(&str, &str); 3] = [
@@ -79,25 +128,10 @@ pub async fn run(cfg: &Config, args: Args) -> Result<()> {
         .with_setting("readonly", "1");
     ch.query("SELECT 1").fetch_one::<u8>().await.with_context(|| format!("ClickHouse at {} as {user}", cfg.clickhouse_url))?;
 
-    let app = Arc::new(App {
-        ch,
-        cache: Mutex::new(HashMap::new()),
-        cache_ttl: Duration::from_secs(args.cache_s),
-        gate: Semaphore::new(4),
-        names: Mutex::new(None),
-    });
-    let api = Router::new()
-        .route("/health", get(health))
-        .route("/summary", get(summary))
-        .route("/tokens", get(tokens))
-        .route("/token/{mint}", get(token))
-        .route("/breakdown", get(breakdown))
-        .route("/fills", get(fills))
-        .route("/check", get(check))
-        .route("/sandwiches", get(sandwiches))
-        .route("/crosscheck", get(crosscheck))
-        .fallback(|| async { ApiError::NotFound("no such endpoint".into()) })
-        .with_state(app);
+    let app = Arc::new(App::new(ch, Duration::from_secs(args.cache_s)));
+    let api = api_routes(app.clone());
+    let _ = app.router.set(api.clone());
+    tokio::spawn(app.clone().keep_fresh());
     let index = args.web_dir.join("index.html");
     if !index.exists() {
         tracing::warn!("{} is missing: build the web app (cd web && npm ci && npm run build); serving the API only", index.display());
@@ -123,6 +157,21 @@ pub async fn run(cfg: &Config, args: Args) -> Result<()> {
         })
         .await?;
     Ok(())
+}
+
+fn api_routes(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/summary", get(summary))
+        .route("/tokens", get(tokens))
+        .route("/token/{mint}", get(token))
+        .route("/breakdown", get(breakdown))
+        .route("/fills", get(fills))
+        .route("/check", get(check))
+        .route("/sandwiches", get(sandwiches))
+        .route("/crosscheck", get(crosscheck))
+        .fallback(|| async { ApiError::NotFound("no such endpoint".into()) })
+        .with_state(app)
 }
 
 /// The web app's files: built files under `/assets` (a missing one is a plain 404, never the
@@ -155,10 +204,26 @@ async fn web_cache(req: axum::extract::Request, next: axum::middleware::Next) ->
 
 struct App {
     ch: Client,
-    cache: Mutex<HashMap<String, (Instant, Bytes)>>,
+    cache: Mutex<HashMap<String, Entry>>,
     cache_ttl: Duration,
     gate: Semaphore,
     names: Mutex<Option<(Instant, Arc<Names>)>>,
+    /// The API's own routes, so a request can be re-run in the background.
+    router: OnceLock<Router>,
+    /// Requests being re-run in the background now.
+    refreshing: Mutex<HashSet<String>>,
+    background: Semaphore,
+}
+
+/// A cached answer.
+struct Entry {
+    body: Bytes,
+    /// When it was computed.
+    made: Instant,
+    /// When a visitor last asked for it.
+    visited: Instant,
+    /// Whether it may be served past its time and refreshed in the background.
+    keep: bool,
 }
 
 type Shared = State<Arc<App>>;
@@ -192,52 +257,106 @@ impl IntoResponse for ApiError {
 }
 
 impl App {
-    fn cached(&self, key: &str) -> Option<Bytes> {
-        let m = self.cache.lock().unwrap();
-        m.get(key).filter(|(t, _)| t.elapsed() < self.cache_ttl).map(|(_, b)| b.clone())
+    fn new(ch: Client, cache_ttl: Duration) -> Self {
+        App {
+            ch,
+            cache: Mutex::new(HashMap::new()),
+            cache_ttl,
+            gate: Semaphore::new(QUERY_SLOTS),
+            names: Mutex::new(None),
+            router: OnceLock::new(),
+            refreshing: Mutex::new(HashSet::new()),
+            background: Semaphore::new(BACKGROUND_SLOTS),
+        }
     }
 
-    fn store(&self, key: String, body: Bytes) {
+    /// The cached answer for `key` if it may be served, and whether it is still within `ttl`.
+    fn lookup(&self, key: &str, ttl: Duration, stale_for: Duration) -> Option<(Bytes, bool)> {
+        let mut m = self.cache.lock().unwrap();
+        let e = m.get_mut(key)?;
+        let age = e.made.elapsed();
+        if age >= ttl + stale_for {
+            return None;
+        }
+        e.visited = Instant::now();
+        Some((e.body.clone(), age < ttl))
+    }
+
+    fn store(&self, key: String, body: Bytes, keep: bool) {
         if body.len() > MAX_CACHE_BYTES / 8 {
             return;
         }
         let mut m = self.cache.lock().unwrap();
-        let full = |m: &HashMap<String, (Instant, Bytes)>| {
-            m.len() >= MAX_CACHE_ENTRIES || m.values().map(|(_, b)| b.len()).sum::<usize>() + body.len() > MAX_CACHE_BYTES
-        };
-        if full(&m) {
-            let ttl = self.cache_ttl;
-            m.retain(|_, (t, _)| t.elapsed() < ttl);
-            if full(&m) {
-                m.clear();
+        // a background refresh keeps the time of the last visit
+        let visited = m.remove(&key).map_or_else(Instant::now, |e| e.visited);
+        let mut bytes: usize = m.values().map(|e| e.body.len()).sum();
+        if m.len() >= MAX_CACHE_ENTRIES || bytes + body.len() > MAX_CACHE_BYTES {
+            // make room: drop the answers visited longest ago, down to 90% of the budget
+            let mut by_visit: Vec<(Instant, String)> = m.iter().map(|(k, e)| (e.visited, k.clone())).collect();
+            by_visit.sort();
+            for (_, k) in by_visit {
+                if m.len() < MAX_CACHE_ENTRIES * 9 / 10 && bytes + body.len() <= MAX_CACHE_BYTES * 9 / 10 {
+                    break;
+                }
+                if let Some(e) = m.remove(&k) {
+                    bytes -= e.body.len();
+                }
             }
         }
-        m.insert(key, (Instant::now(), body));
+        m.insert(key, Entry { body, made: Instant::now(), visited, keep });
     }
 
-    /// Serve `uri` from the cache, or run `f` (one of a few at a time) and cache its JSON.
-    async fn serve<T, F>(&self, uri: &Uri, f: F) -> Result<Response, ApiError>
+    /// Serve `uri` from the cache, or run `f` (one of a few at a time) and cache its JSON. An
+    /// answer past its time is served as it is while a refresh runs in the background.
+    async fn serve<T, F>(self: &Arc<Self>, uri: &Uri, f: F) -> Result<Response, ApiError>
+    where
+        T: Serialize,
+        F: Future<Output = Result<T, ApiError>>,
+    {
+        self.serve_with(uri, self.cache_ttl, STALE_FOR, f).await
+    }
+
+    /// Like `serve`, but the answer is never older than `ttl`.
+    async fn serve_live<T, F>(self: &Arc<Self>, uri: &Uri, ttl: Duration, f: F) -> Result<Response, ApiError>
+    where
+        T: Serialize,
+        F: Future<Output = Result<T, ApiError>>,
+    {
+        self.serve_with(uri, ttl, Duration::ZERO, f).await
+    }
+
+    async fn serve_with<T, F>(self: &Arc<Self>, uri: &Uri, ttl: Duration, stale_for: Duration, f: F) -> Result<Response, ApiError>
     where
         T: Serialize,
         F: Future<Output = Result<T, ApiError>>,
     {
         let key = uri.to_string();
-        let body = match self.cached(&key) {
-            Some(b) => b,
+        let keep = !stale_for.is_zero();
+        // a background refresh always runs the query
+        let refreshing = REFRESHING.try_with(|_| ()).is_ok();
+        let hit = if refreshing { None } else { self.lookup(&key, ttl, stale_for) };
+        let body = match hit {
+            Some((b, fresh)) => {
+                if !fresh {
+                    self.refresh_later(key);
+                }
+                b
+            }
             None => {
                 let _permit = self.gate.acquire().await.map_err(|e| ApiError::Internal(e.into()))?;
-                match self.cached(&key) {
-                    Some(b) => b,
+                // another request may have filled it while this one waited
+                match if refreshing { None } else { self.lookup(&key, ttl, Duration::ZERO) } {
+                    Some((b, _)) => b,
                     None => {
                         let v = tokio::time::timeout(QUERY_TIMEOUT, f).await.map_err(|_| ApiError::Timeout)??;
                         let b = Bytes::from(serde_json::to_vec(&v).map_err(|e| ApiError::Internal(e.into()))?);
-                        self.store(key, b.clone());
+                        self.store(key, b.clone(), keep);
                         b
                     }
                 }
             }
         };
-        let max_age = format!("public, max-age={}", self.cache_ttl.as_secs());
+        let max_age = format!("public, max-age={}", ttl.as_secs().min(BROWSER_MAX_AGE));
         Ok((
             [
                 (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
@@ -246,6 +365,67 @@ impl App {
             body,
         )
             .into_response())
+    }
+
+    /// Refresh `key` in the background, unless that's already under way.
+    fn refresh_later(self: &Arc<Self>, key: String) {
+        let app = self.clone();
+        tokio::spawn(async move { app.refresh(key).await });
+    }
+
+    /// Re-run the request `key` (one background request at a time), which replaces its cached answer.
+    async fn refresh(&self, key: String) {
+        if !self.refreshing.lock().unwrap().insert(key.clone()) {
+            return;
+        }
+        // removes `key` from `refreshing` however this ends
+        struct Done<'a>(&'a App, &'a str);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.refreshing.lock().unwrap().remove(self.1);
+            }
+        }
+        let _done = Done(self, &key);
+        let (Some(router), Ok(_slot)) = (self.router.get().cloned(), self.background.acquire().await) else {
+            return;
+        };
+        let Ok(req) = axum::http::Request::get(key.as_str()).body(axum::body::Body::empty()) else {
+            return;
+        };
+        let Ok(res) = REFRESHING.scope((), router.oneshot(req)).await;
+        if !res.status().is_success() {
+            tracing::warn!(key, status = %res.status(), "background refresh failed");
+        }
+    }
+
+    /// Keep the default views, and the answers visitors asked for lately, fresh: refresh each a
+    /// little before its time is up, oldest first, one at a time.
+    async fn keep_fresh(self: Arc<Self>) {
+        loop {
+            for key in self.due() {
+                self.refresh(key).await;
+            }
+            tokio::time::sleep(REFRESH_TICK).await;
+        }
+    }
+
+    /// The answers to refresh now, oldest first: default views not cached yet, then cached ones
+    /// within a tick of their time.
+    fn due(&self) -> Vec<String> {
+        let soon = self.cache_ttl.saturating_sub(REFRESH_TICK);
+        let m = self.cache.lock().unwrap();
+        let mut visited: Vec<(&String, &Entry)> =
+            m.iter().filter(|(k, e)| e.keep && !DEFAULT_VIEWS.contains(&k.as_str()) && e.visited.elapsed() < KEEP_VISITED).collect();
+        visited.sort_by_key(|(_, e)| std::cmp::Reverse(e.visited));
+        visited.truncate(KEEP_MAX);
+        let mut due: Vec<(Option<Instant>, String)> = DEFAULT_VIEWS
+            .iter()
+            .map(|k| (m.get(*k).map(|e| e.made), k.to_string()))
+            .chain(visited.into_iter().map(|(k, e)| (Some(e.made), k.clone())))
+            .filter(|(made, _)| made.is_none_or(|t| t.elapsed() >= soon))
+            .collect();
+        due.sort();
+        due.into_iter().map(|(_, k)| k).collect()
     }
 
     async fn names(&self) -> Result<Arc<Names>, ApiError> {
@@ -369,7 +549,7 @@ struct HealthOut {
 }
 
 async fn health(State(app): Shared, uri: Uri) -> Result<Response, ApiError> {
-    app.serve(&uri, async { Ok(HealthOut { now: now(), freshness: freshness(&app).await? }) }).await
+    app.serve_live(&uri, HEALTH_TTL, async { Ok(HealthOut { now: now(), freshness: freshness(&app).await? }) }).await
 }
 
 fn now() -> u32 {
@@ -1024,6 +1204,44 @@ mod tests {
         assert_eq!(call("/").await, (StatusCode::OK, Some("no-cache".into())));
         assert_eq!(call("/routes").await, (StatusCode::OK, Some("no-cache".into())));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_answers_are_served_at_once_and_refreshed_behind() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static RUNS: AtomicU32 = AtomicU32::new(0);
+        static LIVE_RUNS: AtomicU32 = AtomicU32::new(0);
+        async fn n(State(app): Shared, uri: Uri) -> Result<Response, ApiError> {
+            app.serve(&uri, async { Ok(RUNS.fetch_add(1, Ordering::SeqCst) + 1) }).await
+        }
+        async fn live(State(app): Shared, uri: Uri) -> Result<Response, ApiError> {
+            app.serve_live(&uri, Duration::from_millis(200), async { Ok(LIVE_RUNS.fetch_add(1, Ordering::SeqCst) + 1) }).await
+        }
+        let app = Arc::new(App::new(Client::default(), Duration::from_millis(200)));
+        let router = Router::new().route("/n", get(n)).route("/live", get(live)).with_state(app.clone());
+        app.router.set(router.clone()).ok();
+        let call = |path: &'static str| {
+            let router = router.clone();
+            async move {
+                let res = router.oneshot(axum::http::Request::get(path).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+                let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+                String::from_utf8(body.to_vec()).unwrap()
+            }
+        };
+        let pause = |ms| tokio::time::sleep(Duration::from_millis(ms));
+        assert_eq!(call("/n").await, "1"); // computed
+        assert_eq!(call("/n").await, "1"); // cached
+        assert_eq!(call("/live").await, "1");
+        pause(250).await;
+        assert_eq!(call("/n").await, "1"); // past its time: served at once, refreshed behind
+        assert_eq!(call("/live").await, "2"); // never served past its time
+        pause(100).await;
+        assert_eq!(call("/n").await, "2");
+        assert_eq!(RUNS.load(Ordering::SeqCst), 2);
+        // the background task would refresh the default views (not cached yet) and /n, not /live
+        let due = app.due();
+        assert_eq!(due.len(), DEFAULT_VIEWS.len() + 1);
+        assert!(due.contains(&"/n".to_string()) && !due.contains(&"/live".to_string()));
     }
 
     fn agg(key: &str, fills: u64, p50: f64) -> Agg {

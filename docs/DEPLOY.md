@@ -185,8 +185,10 @@ transactions, and below `HALT_FREE_GB` it stops inserting.
 The API reads ClickHouse as the read-only user (`CLICKHOUSE_READER_USER`) and serves the built
 web app from `web/dist`. It listens on a loopback address only (`API_LISTEN`, default
 `127.0.0.1:8095`) and refuses anything else, so it is reached only through the HTTPS proxy in
-front of it. Responses are cached for a minute (`API_CACHE_S`) and at most four queries run at a
-time. It makes no CoinGecko calls, so visitors spend no credits.
+front of it. Answers are cached for 15 minutes (`API_CACHE_S`); an older answer is served at
+once while it refreshes, and a background task keeps the pages' default views and recently
+visited answers fresh, one at a time. At most four queries run at a time. It makes no
+CoinGecko calls, so visitors spend no credits.
 
 The web app is static files. Build them on another machine with Node 20+ and copy them over,
 or build them on the host under the same memory cap as the Rust build (see "Updating", step 6).

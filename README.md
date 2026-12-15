@@ -199,8 +199,9 @@ CoinGecko's or GeckoTerminal's attribution; the costs are labelled as computed b
 
 `filltax api` serves the web app and a read-only JSON API from ClickHouse's read-only user. It
 listens on 127.0.0.1:8095 (`API_LISTEN`) and refuses a non-loopback address unless given
-`--allow-non-loopback`; caches each answer for a minute (`API_CACHE_S`); runs at most four
-queries at a time; and makes no CoinGecko calls.
+`--allow-non-loopback`; caches each answer for 15 minutes (`API_CACHE_S`), refreshing the pages'
+default views and recently visited answers in the background, one at a time, so a visitor
+rarely waits; runs at most four queries at a time; and makes no CoinGecko calls.
 
 | Endpoint | Returns |
 |---|---|

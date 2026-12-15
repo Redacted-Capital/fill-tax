@@ -115,8 +115,8 @@ enum Cmd {
         /// The built web app.
         #[arg(long, env = "WEB_DIR", default_value = "web/dist")]
         web_dir: PathBuf,
-        /// Seconds an API response is cached (in memory and by browsers).
-        #[arg(long, env = "API_CACHE_S", default_value_t = 60)]
+        /// Seconds an API answer counts as fresh; the API refreshes answers in the background.
+        #[arg(long, env = "API_CACHE_S", default_value_t = 900)]
         cache_s: u64,
         #[arg(long)]
         allow_non_loopback: bool,
